@@ -17,16 +17,14 @@ from training.nova3r.data.dataset_utils import read_image_cv2
 class Front3DSDFDataset(SDFDatasetMixin):
     """Load 3D-FRONT cubemaps and room UDF data like SAGE/ScanNet++."""
 
-    AVAILABLE_MODALITIES = frozenset({
-        "images", "cameras", "surface", "geo_points", "conditioning_latent",
-        "visible_geometry_latent", "image_features", "gt_latent",
-    })
     def __init__(
         self, common_conf, data_root, split="train", samples_list_path=None,
         format="mesh", sdf_data_root=None, pose_root=None, anon_mask_root=None,
         dataset_prefix="3dfront", distance_suffix="udf",
         load_conditioning_latent=False, conditioning_latent_root=None,
-        image_feature_root=None, gt_latent_root=None, gt_latent_source="latent",
+        image_feature_root=None, cubemap_image_root=None, cubemap_fov=90.0,
+        cubemap_resolution=518, cubemap_include_cls_token=True,
+        gt_latent_root=None, gt_latent_source="latent",
         subseq_ids=None, modalities=None, load_visible_geometry_latent=False,
         visible_geometry_latent_root=None,
         geometry_coordinate_frame=None,
@@ -45,36 +43,21 @@ class Front3DSDFDataset(SDFDatasetMixin):
         if self.distance_suffix not in {"sdf", "udf"}:
             raise ValueError("distance_suffix must be 'sdf' or 'udf'")
         self.configure_subseq_ids(subseq_ids)
-
-        if modalities is None:
-            self.modalities = {"images", "cameras", "surface", "geo_points"}
-            if load_conditioning_latent:
-                self.modalities.add("conditioning_latent")
-            if load_visible_geometry_latent:
-                self.modalities.add("visible_geometry_latent")
-            if image_feature_root is not None:
-                self.modalities.add("image_features")
-        else:
-            self.modalities = {str(modality) for modality in modalities}
-            unknown = self.modalities - self.AVAILABLE_MODALITIES
-            if unknown:
-                raise ValueError(f"Unknown 3D-FRONT modalities: {sorted(unknown)}")
-        if gt_latent_root is not None:
-            self.modalities.add("gt_latent")
-        if "gt_latent" in self.modalities and gt_latent_root is None:
-            raise ValueError("gt_latent_root is required for the gt_latent modality")
-        self.configure_gt_latents(gt_latent_root, gt_latent_source)
-        self.configure_conditioning_latents(
-            "conditioning_latent" in self.modalities, conditioning_latent_root
+        self.configure_modalities(
+            modalities,
+            dataset_label="3D-FRONT",
+            load_conditioning_latent=load_conditioning_latent,
+            conditioning_latent_root=conditioning_latent_root,
+            load_visible_geometry_latent=load_visible_geometry_latent,
+            visible_geometry_latent_root=visible_geometry_latent_root,
+            image_feature_root=image_feature_root,
+            cubemap_image_root=cubemap_image_root,
+            cubemap_fov=cubemap_fov,
+            cubemap_resolution=cubemap_resolution,
+            cubemap_include_cls_token=cubemap_include_cls_token,
+            gt_latent_root=gt_latent_root,
+            gt_latent_source=gt_latent_source,
         )
-        self.configure_visible_geometry_latents(
-            "visible_geometry_latent" in self.modalities, visible_geometry_latent_root
-        )
-        self.image_feature_root = Path(image_feature_root) if image_feature_root else None
-        if "image_features" in self.modalities and (
-            self.image_feature_root is None or not self.image_feature_root.is_dir()
-        ):
-            raise ValueError(f"Image feature root does not exist: {self.image_feature_root}")
 
         if samples_list_path is None:
             self.samples_list = self._discover_samples()
@@ -135,13 +118,27 @@ class Front3DSDFDataset(SDFDatasetMixin):
             raise ValueError(f"Expected 4x4 panorama pose, got {blender_w2c.shape}")
         return world_to_opencv_camera(blender_w2c)
 
-    def _load_image_features(self, seq_name, annotation):
+    def _load_cubemap_images(self, seq_name, annotation, *, subseq_ids=None):
+        room = Path(seq_name)
+        frame = int(Path(annotation["panorama_name"]).stem.rsplit("_", 1)[1])
+        suffix = f"_cube_{int(self.cubemap_fov)}"
+        cube_dir = self.cubemap_image_root / room / f"{room.name}_panorama_{frame:03d}{suffix}"
+        return self._load_cubemap_dino_images(
+            cube_dir,
+            self.subseq_ids if subseq_ids is None else subseq_ids,
+        )
+
+    def _load_image_features(self, seq_name, annotation, *, subseq_ids=None):
         frame = int(Path(annotation["panorama_name"]).stem.rsplit("_", 1)[1])
         path = self.image_feature_root / seq_name / f"{frame:05d}.pt"
         if not path.is_file():
             raise FileNotFoundError(f"Missing panorama image features: {path}")
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        return self._load_panorama_image_features(checkpoint, path)
+        return self._load_panorama_image_features(
+            checkpoint,
+            path,
+            subseq_ids=self.subseq_ids if subseq_ids is None else subseq_ids,
+        )
 
     def _load_views(self, annotation, subseq_ids, load_images, load_cameras, need_transform):
         panorama_w2c = self._load_panorama_w2c(annotation) if need_transform else None
@@ -269,7 +266,9 @@ class Front3DSDFDataset(SDFDatasetMixin):
         if self.load_visible_geometry_latent:
             batch["visible_geometry_latents"] = self._load_visible_geometry_latent(seq_name, ids)
         if "image_features" in self.modalities:
-            batch.update(self._load_image_features(seq_name, annotation))
+            batch.update(self._load_image_features(seq_name, annotation, subseq_ids=subseq_ids))
+        if self.load_cubemap_images:
+            batch.update(self._load_cubemap_images(seq_name, annotation, subseq_ids=subseq_ids))
         if self.load_gt_latent:
             latent = self._load_gt_latent(seq_name, ids)
             batch.update(latent if isinstance(latent, dict) else {"gt_latents": latent})

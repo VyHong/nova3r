@@ -15,17 +15,11 @@ if __package__ in {None, ""}:
 
 from training.nova3r.data.dataset_utils import read_image_cv2
 from training.mesh2sdf.data.sdf_dataset_mixin import SDFDatasetMixin
-from nova3r.utils.batch_debug import save_batch_debug
 from eval.baselines.common import resolve_scannetpp_room
 
 
 class ScanNetPPSDFDataset(SDFDatasetMixin):
     """Load ScanNet++ cubemap panoramas with scanner poses and UDF samples."""
-
-    AVAILABLE_MODALITIES = frozenset({
-        "images", "cameras", "surface", "geo_points", "conditioning_latent",
-        "visible_geometry_latent", "image_features", "gt_latent",
-    })
 
     SCANNER_AXIS_CONVERSION = np.asarray(
         [[0, 1, 0, 0], [0, 0, -1, 0], [-1, 0, 0, 0], [0, 0, 0, 1]],
@@ -48,6 +42,10 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         load_conditioning_latent=False,
         conditioning_latent_root=None,
         image_feature_root=None,
+        cubemap_image_root=None,
+        cubemap_fov=90.0,
+        cubemap_resolution=518,
+        cubemap_include_cls_token=True,
         subseq_ids=None,
         load_visible_geometry_latent=False,
         visible_geometry_latent_root=None,
@@ -61,7 +59,6 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         super().__init__(common_conf)
         if geometry_coordinate_frame is not None:
             self.configure_geometry_coordinate_frame(geometry_coordinate_frame)
-        self.allow_duplicate_img = common_conf.allow_duplicate_img
 
         self.data_root = Path(data_root)
         self.sdf_data_root = Path(sdf_data_root) if sdf_data_root else self.data_root
@@ -77,39 +74,21 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         self.split = split
         self.format = format
         self.configure_subseq_ids(subseq_ids)
-        if modalities is None:
-            self.modalities = {"images", "cameras", "surface", "geo_points"}
-            if load_conditioning_latent:
-                self.modalities.add("conditioning_latent")
-            if load_visible_geometry_latent:
-                self.modalities.add("visible_geometry_latent")
-            if image_feature_root is not None:
-                self.modalities.add("image_features")
-        else:
-            self.modalities = {str(modality) for modality in modalities}
-            unknown = self.modalities - self.AVAILABLE_MODALITIES
-            if unknown:
-                raise ValueError(f"Unknown ScanNet++ modalities: {sorted(unknown)}")
-        if gt_latent_root is not None:
-            self.modalities.add("gt_latent")
-        if "gt_latent" in self.modalities and gt_latent_root is None:
-            raise ValueError("gt_latent_root is required for the gt_latent modality")
-        self.configure_gt_latents(gt_latent_root, gt_latent_source)
-        self.configure_conditioning_latents(
-            "conditioning_latent" in self.modalities, conditioning_latent_root
+        self.configure_modalities(
+            modalities,
+            dataset_label="ScanNet++",
+            load_conditioning_latent=load_conditioning_latent,
+            conditioning_latent_root=conditioning_latent_root,
+            load_visible_geometry_latent=load_visible_geometry_latent,
+            visible_geometry_latent_root=visible_geometry_latent_root,
+            image_feature_root=image_feature_root,
+            cubemap_image_root=cubemap_image_root,
+            cubemap_fov=cubemap_fov,
+            cubemap_resolution=cubemap_resolution,
+            cubemap_include_cls_token=cubemap_include_cls_token,
+            gt_latent_root=gt_latent_root,
+            gt_latent_source=gt_latent_source,
         )
-        self.configure_visible_geometry_latents(
-            "visible_geometry_latent" in self.modalities, visible_geometry_latent_root
-        )
-        self.image_feature_root = (
-            Path(image_feature_root) if image_feature_root is not None else None
-        )
-        if "image_features" in self.modalities and (
-            self.image_feature_root is None or not self.image_feature_root.is_dir()
-        ):
-            raise ValueError(
-                f"Image feature root does not exist: {self.image_feature_root}"
-            )
 
         if samples_list_path is None:
             self.samples_list = self._discover_samples()
@@ -121,51 +100,8 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         self.data_store = {}
         self._load_metadata()
 
-        self.pc_size = common_conf.pc_size
-        self.pc_sharpedge_size = common_conf.pc_sharpedge_size
-        self.pointcloud_sample = getattr(common_conf, "pointcloud_sample", True)
-        self.return_normal = common_conf.return_normal
-        self.sharpedge_label = common_conf.sharpedge_label
-
-        self.sdf_size = common_conf.sdf_size
-        self.sdf_near_size = common_conf.sdf_near_size
-        self.sdf_sharpedge_size = common_conf.sdf_sharpedge_size
-        self.sdf_label = common_conf.sdf_label
-        self.debug_vis_dir = "debug_points/scannetpp_udf_vis"
-
     def __len__(self):
         return len(self.samples_list)
-
-    def _pointcloud_rng(self, seq_name, id, first_subseq_id):
-        if self.split != "train":
-            return self.deterministic_rng(type(self).__name__, self.split, seq_name, id, int(first_subseq_id))
-        if self.pointcloud_sample:
-            return np.random.default_rng()
-
-        return self.deterministic_rng(type(self).__name__, self.split, seq_name, id, int(first_subseq_id))
-
-    def resize_image(self, image, interpolation=cv2.INTER_LANCZOS4):
-        return cv2.resize(image, (self.img_size, self.img_size), interpolation=interpolation)
-
-    @staticmethod
-    def _image_to_tensor(image):
-        image = np.ascontiguousarray(image)
-        tensor = torch.from_numpy(image).permute(2, 0, 1).float()
-        return tensor.div_(255.0)
-
-    @staticmethod
-    def _intrinsics_to_resized_pixels(intrinsics, orig_size_hw, new_size_hw):
-        intrinsics = intrinsics.copy()
-        uses_normalized_intrinsics = (
-            abs(intrinsics[0, 0]) <= 2.0 and abs(intrinsics[1, 1]) <= 2.0 and abs(intrinsics[0, 2]) <= 2.0 and abs(intrinsics[1, 2]) <= 2.0
-        )
-        if uses_normalized_intrinsics:
-            intrinsics[0, :] *= float(orig_size_hw[1])
-            intrinsics[1, :] *= float(orig_size_hw[0])
-
-        intrinsics[0, :] *= new_size_hw[1] / float(orig_size_hw[1])
-        intrinsics[1, :] *= new_size_hw[0] / float(orig_size_hw[0])
-        return intrinsics
 
     def _discover_samples(self):
         if not self.data_root.is_dir():
@@ -174,7 +110,7 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         samples = []
         for image_dir in sorted(self.data_root.glob("*/panocam/images")):
             scene = image_dir.parents[1].name
-            for cube_dir in sorted(image_dir.glob("*_cube_95"), key=self._cube_dir_sort_key):
+            for cube_dir in sorted(image_dir.glob("*_cube_95"), key=self._frame_id_from_cube_dir):
                 if not cube_dir.is_dir():
                     continue
                 frame_id = self._frame_id_from_cube_dir(cube_dir)
@@ -183,16 +119,8 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         return samples
 
     @staticmethod
-    def _cube_dir_sort_key(path):
-        return int(path.name[: -len("_cube_95")])
-
-    @staticmethod
     def _frame_id_from_cube_dir(path):
         return int(path.name[: -len("_cube_95")])
-
-    @staticmethod
-    def _has_complete_cube_faces(path):
-        return all((path / f"{face_idx:04d}.jpg").is_file() for face_idx in range(6))
 
     def _load_metadata(self):
         for sample in self.samples_list:
@@ -229,12 +157,39 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         basis = self.SCANNER_AXIS_CONVERSION
         return basis @ scanner_w2c @ basis.T
 
-    def _load_image_features(self, seq_name, frame_id):
+    def _load_cubemap_images(self, seq_name, frame_id, *, subseq_ids=None):
+        frame_int = int(frame_id)
+        suffix = f"_cube_{int(self.cubemap_fov)}"
+        cube_dir = (
+            self.cubemap_image_root
+            / seq_name
+            / "panocam"
+            / "images"
+            / f"{frame_int}{suffix}"
+        )
+        mask_dir = (
+            self.cubemap_image_root
+            / seq_name
+            / "panocam"
+            / "anon_mask"
+            / f"{frame_int}{suffix}"
+        )
+        return self._load_cubemap_dino_images(
+            cube_dir,
+            self.subseq_ids if subseq_ids is None else subseq_ids,
+            mask_dir=mask_dir,
+        )
+
+    def _load_image_features(self, seq_name, frame_id, *, subseq_ids=None):
         feature_path = self.image_feature_root / seq_name / f"{int(frame_id):05d}.pt"
         if not feature_path.is_file():
             raise FileNotFoundError(f"Missing panorama image features: {feature_path}")
         checkpoint = torch.load(feature_path, map_location="cpu", weights_only=True)
-        return self._load_panorama_image_features(checkpoint, feature_path)
+        return self._load_panorama_image_features(
+            checkpoint,
+            feature_path,
+            subseq_ids=self.subseq_ids if subseq_ids is None else subseq_ids,
+        )
 
     def _load_geometry(self, anno, rng, total_transform, *, load_surface=True, load_geo_points=True):
         surface_path = Path(anno["surface"])
@@ -401,7 +356,9 @@ class ScanNetPPSDFDataset(SDFDatasetMixin):
         if self.load_visible_geometry_latent:
             batch["visible_geometry_latents"] = self._load_visible_geometry_latent(seq_name, ids)
         if "image_features" in self.modalities:
-            batch.update(self._load_image_features(seq_name, ids[0]))
+            batch.update(self._load_image_features(seq_name, ids[0], subseq_ids=subseq_ids))
+        if self.load_cubemap_images:
+            batch.update(self._load_cubemap_images(seq_name, ids[0], subseq_ids=subseq_ids))
         if self.load_gt_latent:
             room = annos[0]["room"]
             if room is not None and self.room_gt_latent_root is None:

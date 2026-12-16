@@ -83,6 +83,7 @@ def sample_depth_pointmap_for_vae(
     confidence_percentile=0.0,
     normalization="none",
     seed=0,
+    normals=None,
 ):
     """Select deterministic random/edge samples and construct ShapeVAE inputs."""
     if pointmaps.ndim != 3 or pointmaps.shape[-1] != 3:
@@ -90,11 +91,17 @@ def sample_depth_pointmap_for_vae(
     expected = num_views * height * width
     if pointmaps.shape[1] != expected:
         raise ValueError(f"Expected {expected} points, got {pointmaps.shape[1]}")
-    normals = _normal_maps(pointmaps, num_views, height, width)
+    if normals is None:
+        normals = _normal_maps(pointmaps, num_views, height, width)
+    else:
+        if normals.shape != pointmaps.shape:
+            raise ValueError(f"Expected normals shaped {tuple(pointmaps.shape)}, got {tuple(normals.shape)}")
+        normals = torch.nn.functional.normalize(normals, dim=-1, eps=1e-8)
     results = []
     for batch_index, (points, point_normals) in enumerate(zip(pointmaps, normals)):
         valid = torch.isfinite(points).all(1) & torch.isfinite(point_normals).all(1)
         valid &= torch.linalg.vector_norm(points, dim=1) > 0
+        valid &= torch.linalg.vector_norm(point_normals, dim=1) > 1e-8
         if confidence is not None:
             scores = confidence[batch_index].reshape(-1)
             valid &= torch.isfinite(scores)

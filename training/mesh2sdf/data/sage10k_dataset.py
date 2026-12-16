@@ -42,18 +42,6 @@ class SAGE10KSDFDataset(SDFDatasetMixin):
     PANORAMA_TO_OPENCV = np.diag(np.asarray([1.0, -1.0, -1.0, 1.0], dtype=np.float32))
     SURFACE_FILENAME = "scene_surface.npz"
     GEO_POINTS_FILENAME = "scene_udf.npz"
-    AVAILABLE_MODALITIES = frozenset(
-        {
-            "images",
-            "cameras",
-            "surface",
-            "geo_points",
-            "conditioning_latent",
-            "visible_geometry_latent",
-            "image_features",
-            "gt_latent",
-        }
-    )
 
     def __init__(
         self,
@@ -68,6 +56,10 @@ class SAGE10KSDFDataset(SDFDatasetMixin):
         load_conditioning_latent=False,
         conditioning_latent_root=None,
         image_feature_root=None,
+        cubemap_image_root=None,
+        cubemap_fov=90.0,
+        cubemap_resolution=518,
+        cubemap_include_cls_token=True,
         gt_latent_root=None,
         gt_latent_source="latent",
         subseq_ids=None,
@@ -88,45 +80,22 @@ class SAGE10KSDFDataset(SDFDatasetMixin):
         self.split = split
         self.format = format
         self.configure_subseq_ids(subseq_ids)
-        if modalities is None:
-            self.modalities = {"images", "cameras", "surface"}
-            if load_conditioning_latent:
-                self.modalities.add("conditioning_latent")
-            if load_visible_geometry_latent:
-                self.modalities.add("visible_geometry_latent")
-            if gt_latent_root is not None:
-                self.modalities.add("gt_latent")
-        else:
-            self.modalities = {str(modality) for modality in modalities}
-            unknown = self.modalities - self.AVAILABLE_MODALITIES
-            if unknown:
-                raise ValueError(
-                    f"Unknown SAGE-10K modalities: {sorted(unknown)}. "
-                    f"Available: {sorted(self.AVAILABLE_MODALITIES)}"
-                )
-        self.configure_conditioning_latents(
-            "conditioning_latent" in self.modalities,
-            conditioning_latent_root,
+        self.configure_modalities(
+            modalities,
+            dataset_label="SAGE-10K",
+            default_modalities=("images", "cameras", "surface"),
+            load_conditioning_latent=load_conditioning_latent,
+            conditioning_latent_root=conditioning_latent_root,
+            load_visible_geometry_latent=load_visible_geometry_latent,
+            visible_geometry_latent_root=visible_geometry_latent_root,
+            image_feature_root=image_feature_root,
+            cubemap_image_root=cubemap_image_root,
+            cubemap_fov=cubemap_fov,
+            cubemap_resolution=cubemap_resolution,
+            cubemap_include_cls_token=cubemap_include_cls_token,
+            gt_latent_root=gt_latent_root,
+            gt_latent_source=gt_latent_source,
         )
-        self.configure_visible_geometry_latents(
-            "visible_geometry_latent" in self.modalities,
-            visible_geometry_latent_root,
-        )
-        self.image_feature_root = (
-            Path(image_feature_root) if image_feature_root is not None else None
-        )
-        if "image_features" in self.modalities:
-            if self.image_feature_root is None:
-                raise ValueError(
-                    "image_feature_root is required when modalities contains image_features"
-                )
-            if not self.image_feature_root.is_dir():
-                raise ValueError(
-                    f"Image feature root does not exist: {self.image_feature_root}"
-                )
-        if gt_latent_root is not None:
-            self.modalities.add("gt_latent")
-        self.configure_gt_latents(gt_latent_root, gt_latent_source)
         if samples_list_path is None:
             self.samples_list = self._discover_samples()
         else:
@@ -186,14 +155,27 @@ class SAGE10KSDFDataset(SDFDatasetMixin):
         panorama_w2c = np.asarray(poses[panorama_name], dtype=np.float32)
         return self.PANORAMA_TO_OPENCV @ panorama_w2c
 
-    def _load_image_features(self, seq_name, anno):
+    def _load_cubemap_images(self, seq_name, anno, *, subseq_ids=None):
+        stem = Path(anno["panorama_name"]).stem
+        suffix = f"_cube_{int(self.cubemap_fov)}"
+        cube_dir = self.cubemap_image_root / seq_name / f"{stem}{suffix}"
+        return self._load_cubemap_dino_images(
+            cube_dir,
+            self.subseq_ids if subseq_ids is None else subseq_ids,
+        )
+
+    def _load_image_features(self, seq_name, anno, *, subseq_ids=None):
         feature_path = self.image_feature_root / seq_name / Path(
             anno["panorama_name"]
         ).with_suffix(".pt")
         if not feature_path.is_file():
             raise FileNotFoundError(f"Missing panorama image features: {feature_path}")
         checkpoint = torch.load(feature_path, map_location="cpu", weights_only=True)
-        return self._load_panorama_image_features(checkpoint, feature_path)
+        return self._load_panorama_image_features(
+            checkpoint,
+            feature_path,
+            subseq_ids=self.subseq_ids if subseq_ids is None else subseq_ids,
+        )
 
     def _load_geometry(
         self,
@@ -398,7 +380,9 @@ class SAGE10KSDFDataset(SDFDatasetMixin):
         if self.load_visible_geometry_latent:
             batch["visible_geometry_latents"] = self._load_visible_geometry_latent(seq_name, ids)
         if "image_features" in self.modalities:
-            batch.update(self._load_image_features(seq_name, anno))
+            batch.update(self._load_image_features(seq_name, anno, subseq_ids=subseq_ids))
+        if self.load_cubemap_images:
+            batch.update(self._load_cubemap_images(seq_name, anno, subseq_ids=subseq_ids))
         if self.load_gt_latent:
             gt_latent = self._load_gt_latent(seq_name, ids)
             if isinstance(gt_latent, dict):

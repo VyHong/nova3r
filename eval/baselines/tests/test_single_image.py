@@ -221,6 +221,78 @@ class LatentTUDFVisibleInference:
         args.input_projection = 'erp'
         self.assertFalse(single_image_settings_match(args, record))
 
+    def test_lari_erp_spherical_correspondences_and_padding(self):
+        from eval.baselines.common import align_lari_pointmap
+        x, y = np.meshgrid(np.arange(8) + .5, np.arange(8) + .5)
+        lon, lat = (x / 8 - .5) * (2 * np.pi), ((y - 2) / 4 - .5) * np.pi
+        rays = np.stack([np.sin(lon)*np.cos(lat), np.sin(lat),
+                         np.cos(lon)*np.cos(lat)], -1)
+        expected = np.stack([rays * 2, rays * 3], axis=2)
+        pointmap = (expected - [0, 0, .4]) / 3
+        # Padding contains finite, nonzero junk and must never enter any layer.
+        pointmap[:2] = 999
+        pointmap[6:] = 999
+        pointmap[2, 0, 1] = 0
+        pointmap[2, 1, 1] = np.nan
+        valid = np.isfinite(pointmap[2:6]).all(-1) & np.any(pointmap[2:6] != 0, -1)
+        expected_valid = expected[2:6][valid]
+        def cast(tensor):
+            np.testing.assert_allclose(tensor[2:6, :, 3:], rays[2:6], atol=1e-6)
+            return {"t_hit": SimpleNamespace(numpy=lambda: np.full((8, 8), 2.))}
+        scene = SimpleNamespace(add_triangles=lambda *a: None, cast_rays=cast)
+        o3d = SimpleNamespace(core=SimpleNamespace(Tensor=lambda a: a),
+            t=SimpleNamespace(geometry=SimpleNamespace(RaycastingScene=lambda: scene)))
+        def refine(prediction, target, **kwargs):
+            np.testing.assert_allclose(prediction, expected_valid, atol=1e-6)
+            return prediction * 1.2 + [.1, -.2, .3], 1.2, np.array([.1, -.2, .3])
+        with patch.dict(sys.modules, {"open3d": o3d}), patch(
+                'eval.baselines.common.align_prediction_to_target', side_effect=refine):
+            aligned, scale, shift, details = align_lari_pointmap(
+                pointmap, np.zeros((3, 3)), [[0, 1, 2]], np.eye(4), None,
+                np.ones((4, 8), bool), projection="erp", refinement_target=expected_valid)
+        np.testing.assert_allclose(aligned, expected_valid*1.2+[.1,-.2,.3], atol=1e-6)
+        self.assertAlmostEqual(scale, 3.6)
+        self.assertEqual(details['correspondence_points'], 32)
+        self.assertEqual(details['alignment_method'], 'lari_first_layer_initialized_camera_erp_chamfer')
+        np.testing.assert_allclose(pointmap[2:6][valid]*scale+shift, aligned, atol=1e-6)
+
+    def test_lari_erp_runner_initializes_once_and_invalidates_old_resume(self):
+        from contextlib import ExitStack
+        from eval.baselines import run
+        with patch('sys.argv', ['run', '--model', 'lari', '--dataset-layout', 'sage10k',
+                                '--input-projection', 'erp', '--visibility-metrics']):
+            args = run.parse_args()
+        args.save_predictions = False
+        args.eval_points = 3
+        cloud = np.ones((3, 3), dtype=np.float32)
+        adapter = SimpleNamespace(predict=lambda sample: cloud, last_face_pointclouds={},
+                                  last_face_pointmaps={'erp': np.ones((8, 8, 2, 3))})
+        sample = SimpleNamespace(key='scene 00000', frame=0)
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            image = Path(directory) / 'erp.png'
+            Image.new('RGB', (8, 4)).save(image)
+            stack.enter_context(patch.object(run, 'resolve_sample', return_value=sample))
+            stack.enter_context(patch.object(run, 'resolve_erp_path', return_value=image))
+            stack.enter_context(patch.object(run, '_panorama_pose', return_value=np.eye(4)))
+            stack.enter_context(patch.object(run, 'load_visibility_geometry', return_value=(cloud, [[0,1,2]], [[0,1,2]], image)))
+            stack.enter_context(patch.object(run, 'sample_mesh_surface', return_value=cloud))
+            stack.enter_context(patch.object(run, 'load_scannetpp_valid_mask', return_value=np.ones((4,8), bool)))
+            stack.enter_context(patch.object(run, 'panorama_visibility_mask', return_value=np.ones(3, bool)))
+            stack.enter_context(patch.object(run, 'compute_visibility_metrics', return_value={}))
+            align = stack.enter_context(patch.object(run, 'align_lari_pointmap',
+                return_value=(cloud, 2., np.array([.1,.2,.3]), {'alignment_method': run.face_alignment_method(args)})))
+            evaluate = stack.enter_context(patch.object(run, 'evaluate_point_clouds', return_value=(cloud, {})))
+            record = run.evaluate_sample(args, adapter, 0, ('scene',0), 1)
+        self.assertEqual(record['status'], 'ok')
+        align.assert_called_once()
+        self.assertEqual(align.call_args.kwargs['projection'], 'erp')
+        self.assertTrue(evaluate.call_args.kwargs['prealigned'])
+        self.assertEqual(record['alignment_scale'], 2.)
+        self.assertEqual(record['alignment_method'], 'lari_first_layer_initialized_camera_erp_chamfer')
+        old_settings = run.single_image_settings(args)
+        old_settings['alignment'] = 'global_gt_scale_translation'
+        self.assertFalse(run.single_image_settings_match(args, {'inference_settings': old_settings}))
+
     def test_lari_first_layer_fit_recovers_scale_and_camera_depth_shift(self):
         from eval.baselines.common import align_lari_pointmap
         height = width = 4
@@ -238,3 +310,43 @@ class LatentTUDFVisibleInference:
         np.testing.assert_allclose(shift,[0,0,.4],atol=1e-5)
         np.testing.assert_allclose(aligned.reshape(4,4,2,3),np.stack([first,second],2),atol=1e-5)
         self.assertEqual(details['correspondence_points'],16)
+
+
+    def test_lari_initialized_chamfer_stays_in_camera_frame(self):
+        from eval.baselines.common import align_lari_pointmap
+        k = np.array([[2., 0., 2.], [0., 2., 2.], [0., 0., 1.]])
+        x, y = np.meshgrid(np.arange(4) + .5, np.arange(4) + .5)
+        rays = np.stack([x, y, np.ones_like(x)], -1) @ np.linalg.inv(k).T
+        expected = np.stack([rays * 2, rays * 3], axis=2)
+        pointmap = expected.copy()
+        pointmap[..., 2] -= .4
+        pointmap /= 3
+        pointmap[0, 0, 1] = 0
+        pointmap[0, 1, 1] = np.nan
+        valid = np.isfinite(pointmap).all(-1) & np.any(pointmap != 0, axis=-1)
+        initialized = expected[valid]
+        c2w = np.array([[0., 0., 1., 7.], [0., 1., 0., -2.], [-1., 0., 0., 5.], [0., 0., 0., 1.]])
+        target_camera = initialized * 1.2 + [0.1, -.2, .3]
+        target_world = target_camera @ c2w[:3, :3].T + c2w[:3, 3]
+        scene = SimpleNamespace(add_triangles=lambda *a: None,
+                                cast_rays=lambda *a: {"t_hit": SimpleNamespace(numpy=lambda: np.full((4, 4), 2.))})
+        o3d = SimpleNamespace(core=SimpleNamespace(Tensor=lambda a: a),
+                              t=SimpleNamespace(geometry=SimpleNamespace(RaycastingScene=lambda: scene)))
+        def refine(prediction, target, **kwargs):
+            from eval.baselines.common import sample_points
+            np.testing.assert_allclose(prediction, sample_points(initialized, 10, 0), atol=1e-6)
+            np.testing.assert_allclose(target, sample_points(target_camera, 10, 0), atol=1e-6)
+            return prediction * 1.2 + [0.1, -.2, .3], 1.2, np.array([.1, -.2, .3])
+        with patch.dict(sys.modules, {"open3d": o3d}), patch('eval.baselines.common.align_prediction_to_target', side_effect=refine):
+            aligned, scale, shift, details = align_lari_pointmap(
+                pointmap, np.zeros((3, 3)), [[0, 1, 2]], np.linalg.inv(c2w), k,
+                np.ones((4, 4), bool), refinement_target=target_world, device="cpu", alignment_points=10)
+        np.testing.assert_allclose(aligned, target_world, atol=1e-6)
+        raw_world = pointmap[valid] @ c2w[:3, :3].T + c2w[:3, 3]
+        np.testing.assert_allclose(raw_world * scale + shift, aligned, atol=1e-6)
+        self.assertAlmostEqual(scale, 3.6)
+        self.assertEqual(details['correspondence_points'], 16)
+        self.assertEqual(details['initialization_fit_points'], 10)
+        self.assertEqual(details['refinement_fit_points'], 10)
+        self.assertEqual(details['refinement_target_points'], 10)
+        self.assertEqual(len(aligned), int(valid.sum()))

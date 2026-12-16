@@ -23,6 +23,7 @@ import torch.nn.functional as F
 import yaml
 
 from .attention_blocks import FourierEmbedder, Transformer, CrossAttentionDecoder, PointCrossAttentionEncoder
+from .bounds_head import SceneBoundsHead
 from .surface_extractors import MCSurfaceExtractor, SurfaceExtractors
 from .volume_decoders import VanillaVolumeDecoder, FlashVDMVolumeDecoding, HierarchicalVolumeDecoding
 from ..utils import logger, synchronize_timer, smart_load_model
@@ -219,6 +220,8 @@ class ShapeVAE(VectsetVAE):
         sdf_label_scale: float = 128.0,
         predict_rgb: bool = False,
         rgb_loss_weight: float = 1.0,
+        predict_bounds: bool = False,
+        bounds_head_cfg=None,
         use_ln_post: bool = True,
         ckpt_path=None,
         cfg=None,
@@ -289,6 +292,13 @@ class ShapeVAE(VectsetVAE):
                 qk_norm=qk_norm,
                 label_type=label_type,
             )
+
+        self.predict_bounds = bool(predict_bounds)
+        self.bounds_head = None
+        if self.predict_bounds:
+            bounds_kwargs = dict(bounds_head_cfg or {})
+            bounds_kwargs.setdefault("latent_dim", width)
+            self.bounds_head = SceneBoundsHead(**bounds_kwargs)
 
         self.scale_factor = scale_factor
         self.sdf_label_scale = sdf_label_scale
@@ -365,6 +375,20 @@ class ShapeVAE(VectsetVAE):
         if self.rgb_decoder is None:
             raise RuntimeError("RGB prediction is disabled; set predict_rgb=true")
         return torch.sigmoid(self.rgb_decoder(queries=queries, latents=latents))
+
+    def decode_bounds(self, latents, padding: float = 0.0):
+        """Predict normalized scene AABB [min_xyz, max_xyz] from decoded latents."""
+        if self.bounds_head is None:
+            raise RuntimeError("Bounds prediction is disabled; set predict_bounds=true or call load_bounds_head()")
+        return self.bounds_head(latents, padding=padding)
+
+    def load_bounds_head(self, ckpt_path, map_location="cpu"):
+        """Attach a standalone SceneBoundsHead checkpoint parallel to geo_decoder."""
+        head = SceneBoundsHead.from_checkpoint(ckpt_path, map_location=map_location)
+        device = next(self.parameters()).device
+        self.bounds_head = head.to(device=device)
+        self.predict_bounds = True
+        return self.bounds_head
 
     def _encode(self, pointmaps, sample_posterior=True, **kwargs):
         latents = self.encode(pointmaps, sample_posterior=sample_posterior)
@@ -474,6 +498,8 @@ class ShapeVAEDecoder(VectsetVAE):
         point_feats: int = 3,
         predict_rgb: bool = False,
         rgb_loss_weight: float = 1.0,
+        predict_bounds: bool = False,
+        bounds_head_cfg=None,
         downsample_ratio: int = 20,
         geo_decoder_downsample_ratio: int = 1,
         geo_decoder_mlp_expand_ratio: int = 4,
@@ -556,6 +582,13 @@ class ShapeVAEDecoder(VectsetVAE):
                 label_type=label_type,
             )
 
+        self.predict_bounds = bool(predict_bounds)
+        self.bounds_head = None
+        if self.predict_bounds:
+            bounds_kwargs = dict(bounds_head_cfg or {})
+            bounds_kwargs.setdefault("latent_dim", width)
+            self.bounds_head = SceneBoundsHead(**bounds_kwargs)
+
         self.scale_factor = scale_factor
         self.latent_shape = (num_latents, embed_dim)
 
@@ -567,6 +600,20 @@ class ShapeVAEDecoder(VectsetVAE):
         if self.rgb_decoder is None:
             raise RuntimeError("RGB prediction is disabled; set predict_rgb=true")
         return torch.sigmoid(self.rgb_decoder(queries=queries, latents=latents))
+
+    def decode_bounds(self, latents, padding: float = 0.0):
+        """Predict normalized scene AABB [min_xyz, max_xyz] from decoded latents."""
+        if self.bounds_head is None:
+            raise RuntimeError("Bounds prediction is disabled; set predict_bounds=true or call load_bounds_head()")
+        return self.bounds_head(latents, padding=padding)
+
+    def load_bounds_head(self, ckpt_path, map_location="cpu"):
+        """Attach a standalone SceneBoundsHead checkpoint parallel to geo_decoder."""
+        head = SceneBoundsHead.from_checkpoint(ckpt_path, map_location=map_location)
+        device = next(self.parameters()).device
+        self.bounds_head = head.to(device=device)
+        self.predict_bounds = True
+        return self.bounds_head
 
     def remove_encoder_keys(self, state_dict):
         encoder_keys = [key for key in state_dict.keys() if key.startswith("encoder")]

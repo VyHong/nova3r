@@ -57,6 +57,19 @@ version are reused. Errors do not roll back packages installed in earlier steps.
 Baseline source repositories, their initialized submodules, model weights, and
 system GPU drivers remain separate prerequisites.
 
+The original bundle's FlexGEMM, O-Voxel, CuMesh, nvdiffrast, and nvdiffrec kernels were built for
+Hopper (`sm_90`) without a compatible Ada fallback. Matching Python, Torch, and
+CUDA versions does not make those binaries executable on an RTX 4090 (`sm_89`).
+Imports can pass while the first sparse-convolution or meshing kernel fails with
+`no kernel image is available for execution on the device`. Rebuild those five
+packages with `TORCH_CUDA_ARCH_LIST='8.9+PTX'` for this machine. Keep rebuilt
+wheels and source/build provenance under
+`artifacts/cuda_extensions/genrecon_sm89/`; reinstalling the original ZIP can
+overwrite these GPU-specific repairs. GenReCon should use
+`ATTN_BACKEND=xformers SPARSE_ATTN_BACKEND=xformers`, its default low-VRAM mode,
+and one worker for the first full-scene smoke test on the 24 GB GPU.
+
+
 To rebuild a bundle from a working installation (including the VolFill
 supplements in `deps/volfill-runtime`), use:
 
@@ -174,8 +187,13 @@ It passes the panorama directly through each model's existing image preprocessin
 no cubemap faces or intrinsics are supplied. NOVA3R uses its official single-view
 image duplication. LaRI and VolFill treat ERP as an ordinary image, so this is an
 input ablation, with their native predicted XYZ retained rather than reinterpreted
-as spherical depth. All models receive one global GT scale/translation fit for
-scoring. LaRI's native per-face first-layer alignment is not used in ERP mode.
+as spherical depth. NOVA3R and VolFill receive one global GT scale/translation fit for scoring.
+LaRI now initializes scale and camera-Z translation from first-layer pixel
+correspondences using spherical ERP GT raycasts, then refines scale and XYZ
+translation in panorama camera coordinates against all GT. The native predicted
+XYZ is retained; it is not reinterpreted as spherical depth. Centered padding
+bands are excluded from every layer. Fits use deterministic subsamples capped
+at 100,000 points; the composed transform applies to all valid native points.
 Camera poses place predictions for evaluation; GT geometry is used for alignment
 and metrics, not as model input.
 
@@ -199,12 +217,74 @@ Ensure the GPU has memory for the concurrent models. Resume remains enabled.
 
 The accepted projection and cleanup recipe for the two padded 3D-FRONT meshes
 is saved in [the colorization README](../../artifacts/panorama_mesh_colorization/README.md).
-Run `OMP_NUM_THREADS=4 python artifacts/panorama_mesh_colorization/colorize.py`
-from the repository root in the `nova3r` environment. The script projects ERP RGB,
+Run `OMP_NUM_THREADS=4 python artifacts/panorama_mesh_colorization/colorize.py --preset 3dfront-padded`
+from the repository root in the `nova3r` environment. The same script accepts custom
+`--mesh` and `--panorama` inputs; saved ScanNet++ recipes are listed by `--help`. The script projects ERP RGB,
 colors nearby small hidden islands to remove blue speckles, and leaves other
 hidden surfaces muted slate blue. The README records all thresholds and the
 coordinate convention. This visualization cleanup does not alter mesh geometry
 or evaluation visibility metrics.
+
+### World Tracing on one ERP image
+
+Run a single 3D-FRONT test panorama using the World Tracing scene checkpoint:
+
+```bash
+BENCHMARK_PYTHON=/opt/conda/envs/nova3r/bin/python BENCHMARK_SUFFIX=smoke \
+  bash scripts/eval/benchmark_erp.sh worldtracing 3dfront --limit 1 --fail-fast
+```
+
+The optional `--worldtracing-checkpoint /path/to/model.pt` uses a local
+checkpoint. The default resolves `hf://haoz19/scene-model-6layer-840` and
+caches it under the launcher's `HF_HOME`. Use `--worldtracing-python` if
+World Tracing requires a separate interpreter.
+
+This ERP ablation runs the released r69l model once on a centered 840×420
+panorama inside its required 840×840 input. Padding is masked and removed
+from all six output layers. The camera pose places the native predicted XYZ
+in world coordinates, and the evaluator fits one global scale and XYZ
+translation to GT, as for VolFill and NOVA3R in single-ERP mode. Results,
+visibility metrics, and aligned point clouds are written under
+`eval_results/baselines/worldtracing/3dfront_single_erp_smoke`.
+
+If the global alignment gives a poor fit, compare the same sample with LaRI's
+first-layer spherical-ray initialization followed by camera-space Chamfer
+refinement:
+
+```bash
+BENCHMARK_PYTHON=/opt/conda/envs/nova3r/bin/python BENCHMARK_SUFFIX=smoke_initialized \
+  bash scripts/eval/benchmark_erp.sh worldtracing 3dfront --limit 1 --fail-fast \
+  --worldtracing-alignment initialized-chamfer
+```
+
+For an experimental single-image reprojection, use
+`--worldtracing-alignment spherical-initialized-chamfer` and a separate
+`BENCHMARK_SUFFIX`. This places the native camera-space range from each
+predicted layer on the corresponding ERP pixel ray. World Tracing's
+first layer then initializes the same LaRI fit and refinement. Keep these
+results separate from the native-XYZ baseline.
+
+The released checkpoint is gated. If the launcher cannot find your existing
+Hugging Face credentials, keep your authenticated `HF_HOME` and set
+`HF_HUB_CACHE="$PWD/checkpoints/hf_baselines/hub"` separately to use the
+project cache.
+
+### World Tracing cubemap benchmark
+
+```bash
+BENCHMARK_PYTHON=/opt/conda/envs/nova3r/bin/python \
+  bash scripts/eval/benchmark_single_image.sh worldtracing all
+```
+
+The launcher runs the three 100-scene splits serially. For each panorama,
+the persistent r69l worker processes the six 90° faces one at a time and
+keeps the six native point layers per face. The evaluator fits scale and
+translation independently against each ground-truth frustum, merges the
+aligned faces, and reports the shared visibility and complete-scene metrics.
+Successful records are checkpointed per scene under
+`eval_results/baselines/worldtracing/<dataset>_independent_faces_cube90`.
+Add `--save-predictions` when dense aligned point clouds are needed.
+Use `HF_HUB_OFFLINE=1` once the checkpoint is cached.
 
 ## VolFill empty cubemap face recovery
 
@@ -290,3 +370,59 @@ Raw measurements and metric comparisons are under
 `profile_baseline.log`, `profile_fast_geometry.log` and `batch_speed_probe.json`.
 The resumable supervisor is `scripts/eval/resume_lari_corrected.py`; its current
 state is `resume_status.json` in that same suite directory.
+
+## Qualitative render policy
+
+Use full native VolFill, PaGeR, and LaRI geometry, with alignment fitted on
+subsamples. See [BASELINE_RENDERING.md](BASELINE_RENDERING.md) for the user
+decisions, source selection, and provenance requirements.
+
+## LaRI machine readiness after dataset mounts
+
+Run the input check in the execution environment that can see the dataset FUSE
+mounts (outside the Codex filesystem sandbox):
+
+```bash
+/opt/conda/envs/nova3r/bin/python scripts/eval/check_lari_inputs.py
+```
+
+It checks every final test entry for six images, camera metadata, poses, GT
+surfaces, and visibility meshes, writes
+`eval_results/baselines/lari/input_readiness.json`, and exits nonzero if any
+sample is missing required inputs. A mount process existing does not mean its
+files are ready. In particular, SAGE requires the separate
+`/tmp/datasets/sage-10k/panorama-scenes` mesh mount.
+
+The machine preflight verified RTX 4090 CUDA execution, offline LaRI checkpoint
+loading and inference, all three CUDA Chamfer integration tests, and one full
+ScanNet++ sample with initialized camera Chamfer and visibility metrics.
+Evidence is under `eval_results/baselines/lari/machine_readiness/`.
+The supervisor runs two datasets concurrently by default and queues the third.
+Each dataset waits for its own input check to pass, retries incomplete runs, and
+resumes successful records with the initialized camera-space alignment. Run using:
+
+```bash
+/opt/conda/envs/nova3r/bin/python scripts/eval/resume_lari_initialized.py --parallel 2
+```
+
+Live status and per-dataset logs are in
+`eval_results/baselines/lari/initialized_camera_chamfer_suite/`. The optional
+`--pause-keepalive-pid PID` pauses only a verified `gpu_keepalive.py` process
+while the suite runs and restores it on completion or graceful shutdown.
+CUDA alignment uses deterministic 100k-point fitting, 300 iterations, and the
+existing learning rate; concurrency does not reduce the evaluation protocol.
+
+
+Corrected LaRI ERP rerun (100 samples per dataset, separate from legacy ERP):
+
+```bash
+BENCHMARK_SUFFIX=initialized_camera_chamfer NOVA3R_CHAMFER_CUDA=1 \
+  bash scripts/eval/benchmark_erp.sh lari all --lari-alignment initialized-chamfer
+```
+
+Outputs are `eval_results/baselines/lari/<dataset>_single_erp_initialized_camera_chamfer`;
+logs are in `eval_results/baselines/erp_suite_initialized_camera_chamfer`.
+Records identify `lari_first_layer_initialized_camera_erp_chamfer`, spherical
+pixel-center correspondences, exclusion of square padding, initialization,
+refinement, and the composed world-space transform. Resume rejects old global-fit
+settings. Nonpositive initial scales remain explicit failed samples.

@@ -21,6 +21,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from eval.baselines.common import (
     _panorama_pose,
+    atomic_json,
+    crop_to_gt_bounds,
     align_lari_pointmap,
     load_cameras,
     load_scannetpp_valid_mask,
@@ -47,7 +49,7 @@ from eval.baselines.common import (
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=("genrecon", "nova3r", "pager", "lari", "volfill"), default="nova3r")
+    parser.add_argument("--model", choices=("genrecon", "nova3r", "pager", "lari", "volfill", "worldtracing"), default="nova3r")
     parser.add_argument(
         "--dataset-layout",
         choices=("sage10k", "scannetpp", "3dfront"),
@@ -119,6 +121,10 @@ def parse_args():
                         help="First-hit distance tolerance in scene units (default: 0.01)")
     parser.add_argument("--visibility-metrics", action="store_true",
                         help="Report visible/occluded GT coverage and write table.md/table.csv")
+    parser.add_argument("--gt-bounds-padding", type=float, default=None,
+                        help="Oracle oriented GT crop after alignment; extent fraction per side (e.g. 0.05)")
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--save-predictions", action="store_true")
     parser.add_argument(
         "--resume",
@@ -190,7 +196,7 @@ def parse_args():
     parser.add_argument("--pager-sky-threshold", type=float, default=0.3)
     parser.add_argument("--lari-repo", type=Path, default=REPO_ROOT / "third_party/LaRI")
     parser.add_argument("--lari-python", default=sys.executable)
-    parser.add_argument("--lari-alignment", choices=("native", "all-chamfer", "visible-chamfer", "merged-chamfer"), default="native")
+    parser.add_argument("--lari-alignment", choices=("native", "initialized-chamfer", "all-chamfer", "visible-chamfer", "merged-chamfer"), default="initialized-chamfer")
     parser.add_argument("--lari-checkpoint", default="lari_scene_pointmap.pth")
     parser.add_argument("--volfill-repo", type=Path, default=REPO_ROOT / "third_party/VolFill")
     parser.add_argument("--volfill-python", default=sys.executable)
@@ -200,8 +206,25 @@ def parse_args():
     parser.add_argument("--volfill-cfg-strength", type=float, default=3.0)
     parser.add_argument("--volfill-threshold", type=float, default=0.8,
                         help="Surface threshold in voxel units, following upstream visualization")
+    parser.add_argument('--worldtracing-repo', type=Path, default=REPO_ROOT/'third_party/world-tracing')
+    parser.add_argument('--worldtracing-python', default=sys.executable)
+    parser.add_argument('--worldtracing-checkpoint', default='hf://haoz19/scene-model-6layer-840')
+    parser.add_argument('--worldtracing-steps', type=int, default=20)
+    parser.add_argument('--worldtracing-alignment', choices=('global-chamfer', 'centered-chamfer', 'initialized-chamfer', 'spherical-initialized-chamfer'),
+                        default='global-chamfer',
+                        help="ERP alternatives: centered-chamfer decouples scale/shift via median/radius init; "
+                             "initialized-chamfer uses layer 1; spherical also reprojects native range")
     args = parser.parse_args()
-    args.independent_faces = args.nova3r_independent_faces or (args.model in ("lari", "volfill") and args.input_projection == "cubemap")
+    if args.model == 'worldtracing' and args.worldtracing_steps < 1:
+        parser.error('--worldtracing-steps must be positive')
+    if args.gt_bounds_padding is not None and (not np.isfinite(args.gt_bounds_padding) or args.gt_bounds_padding < 0):
+        parser.error("--gt-bounds-padding must be finite and nonnegative")
+    if args.num_shards < 1 or not 0 <= args.shard_index < args.num_shards:
+        parser.error("Require 0 <= shard-index < num-shards")
+    if (args.model == 'worldtracing' and args.worldtracing_alignment != 'global-chamfer'
+            and args.input_projection != 'erp'):
+        parser.error('World Tracing initialized alignment requires --input-projection erp')
+    args.independent_faces = args.nova3r_independent_faces or (args.model in ("lari", "volfill", "worldtracing") and args.input_projection == "cubemap")
     if args.volfill_steps < 1 or args.volfill_threshold < 0:
         parser.error("VolFill requires positive steps and a nonnegative surface threshold")
     if args.workers is not None and args.workers < 1:
@@ -216,7 +239,7 @@ def parse_args():
             "split_list": REPO_ROOT / "data/sage-10k/test_list.json",
             "cubemap_root": Path("/tmp/datasets/sage-10k/cubemap_data/cubemaps"),
             "pose_root": Path("/mnt/projects/theses/vyhong/sage-10k/poses"),
-            "scene_root": Path("/tmp/datasets/sage-10k/udf"),
+            "scene_root": Path("/tmp/datasets/sage-10k/udf_color"),
         },
         "scannetpp": {
             "split_list": REPO_ROOT / "data/scannetpp/final_test_list.json",
@@ -228,7 +251,7 @@ def parse_args():
             "split_list": REPO_ROOT / "data/3dfront/final_test_list.json",
             "cubemap_root": Path("/tmp/datasets/3dfront/cubemap_data"),
             "pose_root": Path("/tmp/datasets/3dfront/panorama_scenes"),
-            "scene_root": Path("/tmp/datasets/3dfront/better_udf"),
+            "scene_root": Path("/tmp/datasets/3dfront/udf_color"),
         },
     }[args.dataset_layout]
     for name, value in layout_defaults.items():
@@ -294,20 +317,58 @@ def save_ply(points, path):
     o3d.io.write_point_cloud(str(path), cloud)
 
 
+def uses_erp_pointmap_alignment(args):
+    return args.input_projection == "erp" and (
+        (args.model == "lari" and args.lari_alignment in ("native", "initialized-chamfer"))
+        or (args.model == "worldtracing"
+            and getattr(args, "worldtracing_alignment", "global-chamfer")
+            in ("initialized-chamfer", "spherical-initialized-chamfer"))
+    )
+
+
+def uses_centered_global_alignment(args):
+    return (args.model == "worldtracing"
+            and getattr(args, "worldtracing_alignment", "global-chamfer") == "centered-chamfer")
+
+
 def face_alignment_method(args):
     if args.input_projection == "erp":
+        if uses_erp_pointmap_alignment(args):
+            return ("lari_first_layer_erp_scale_camera_z_shift"
+                    if args.model == "lari" and args.lari_alignment == "native"
+                    else "lari_first_layer_initialized_camera_erp_chamfer")
+        if uses_centered_global_alignment(args):
+            return "centered_global_gt_scale_translation"
         return "global_gt_scale_translation"
     if args.model == "lari":
         return {"merged-chamfer": "merged_layers_faces_global_gt_scale_translation",
                 "native": "lari_first_layer_scale_camera_z_shift",
+                "initialized-chamfer": "lari_first_layer_initialized_camera_frustum_chamfer",
                 "all-chamfer": "independent_face_frustum_gt_scale_translation",
                 "visible-chamfer": "independent_face_visible_gt_chamfer_scale_translation"}[args.lari_alignment]
     return "independent_face_frustum_gt_scale_translation"
 
 
 def single_image_settings(args):
+    if args.model == 'worldtracing':
+        import subprocess
+        revision = subprocess.run(['git', '-C', str(args.worldtracing_repo), 'rev-parse', 'HEAD'],
+                                  capture_output=True, text=True)
+        return dict(checkpoint=args.worldtracing_checkpoint, config='r69l', steps=args.worldtracing_steps,
+                    source_revision=revision.stdout.strip() if revision.returncode == 0 else None,
+                    input_projection=args.input_projection, image_size=840, layers=6, precision='bf16_autocast',
+                    mask_source='opaque_rgb_input_not_gt', center_crop=False, background_matting=False,
+                    validity='input_anonymization_mask_and_finite_nonzero_xyz_all_layers',
+                    alignment=face_alignment_method(args),
+                    gt_crop_input='all_native_aligned_layer_points_v1',
+                    **(dict(erp_preprocessing='centered_letterbox_840_native_xyz_v1')
+                       if args.input_projection == 'erp' else {}),
+                    **(dict(erp_output_geometry='native_range_on_spherical_rays_v1')
+                       if getattr(args, 'worldtracing_alignment', None) == 'spherical-initialized-chamfer' else {}),
+                    **(dict(alignment_sampling='uniform_without_replacement_v1',
+                            alignment_point_cap=100_000) if uses_erp_pointmap_alignment(args) else {}))
     if args.model == "lari":
-        return {"checkpoint": args.lari_checkpoint, "input_projection": args.input_projection, "alignment": face_alignment_method(args), "iterations": args.alignment_iterations, "lr": args.alignment_lr, "empty_value_policy": "drop_nonfinite_and_exact_zero_xyz" if args.lari_alignment in ("merged-chamfer", "all-chamfer") else "drop_nonfinite"}
+        return {**({"alignment_sampling": "uniform_without_replacement_v1", "alignment_point_cap": 100_000} if args.lari_alignment in ("native", "initialized-chamfer") else {}), "checkpoint": args.lari_checkpoint, "input_projection": args.input_projection, "alignment": face_alignment_method(args), "iterations": args.alignment_iterations, "lr": args.alignment_lr, "empty_value_policy": "drop_nonfinite_and_exact_zero_xyz" if args.lari_alignment in ("merged-chamfer", "all-chamfer", "initialized-chamfer") else "drop_nonfinite"}
     if args.model == "volfill":
         return {"checkpoint": args.volfill_checkpoint, "input_projection": args.input_projection, "steps": args.volfill_steps,
                 "cfg_strength": args.volfill_cfg_strength, "threshold": args.volfill_threshold,
@@ -327,6 +388,11 @@ def single_image_settings_match(args, record):
 
 
 def build_adapter(args):
+    if args.model == 'worldtracing':
+        from eval.baselines.adapters.world_tracing import WorldTracingAdapter
+        return WorldTracingAdapter(args.worldtracing_repo, args.worldtracing_python, args.device,
+                                   args.face_order, single_image_settings(args), args.seed,
+                                   erp_root=args.erp_root)
     if args.model in ("lari", "volfill"):
         from eval.baselines.adapters.single_image import SingleImageAdapter
 
@@ -437,7 +503,8 @@ def evaluate_sample(args, adapter, index, entry, total):
             for name, points in adapter.last_diagnostic_pointclouds.items():
                 save_ply(points, diagnostic_dir / f"{sample_stem}_{name}.ply")
         pred = sample_points(prediction, args.eval_points, args.seed + index)
-        if args.visibility_metrics or getattr(args, "independent_faces", False):
+        if (args.visibility_metrics or args.gt_bounds_padding is not None or getattr(args, "independent_faces", False)
+                or uses_erp_pointmap_alignment(args)):
             vertices, faces, evaluation_faces, mesh_path = load_visibility_geometry(
                 sample, args.visibility_mesh_root, args.anonymization_root,
             )
@@ -445,13 +512,29 @@ def evaluate_sample(args, adapter, index, entry, total):
         else:
             target = sample_points(load_scene_points(sample.surface_path), args.eval_points, args.seed + index)
         visible = None
-        if args.visibility_metrics or (args.independent_faces and args.model == "lari" and args.lari_alignment == "visible-chamfer"):
+        if (args.visibility_metrics or (args.independent_faces and args.model == "lari" and args.lari_alignment == "visible-chamfer")
+                or uses_erp_pointmap_alignment(args)):
             center = np.linalg.inv(_panorama_pose(sample))[:3, 3]
             visible = panorama_visibility_mask(target, center, vertices, faces, args.visibility_tolerance)
         geometry_seconds = time.perf_counter() - geometry_started
         alignment_started = time.perf_counter()
         face_alignments = {}
         skipped_faces = {}
+        erp_alignment = None
+        if uses_erp_pointmap_alignment(args):
+            from PIL import Image
+            path = resolve_erp_path(sample, args.erp_root)
+            with Image.open(path) as image:
+                width, height = image.size
+            valid_pixels = load_scannetpp_valid_mask(sample, path, width, height)
+            merged_prediction, scale, shift, details = align_lari_pointmap(
+                adapter.last_face_pointmaps["erp"], vertices, faces, _panorama_pose(sample),
+                None, valid_pixels, projection="erp",
+                refinement_target=None if args.model == "lari" and args.lari_alignment == "native" else target,
+                device=args.device, seed=args.seed + index,
+                max_iterations=args.alignment_iterations, lr=args.alignment_lr)
+            erp_alignment = dict(scale=scale, shift=shift.tolist(), **details)
+            pred = sample_points(merged_prediction, args.eval_points, args.seed + index)
         face_clouds = getattr(adapter, "last_face_pointclouds", {})
         if face_clouds and not (args.model == "lari" and args.lari_alignment == "merged-chamfer"):
             from PIL import Image
@@ -474,10 +557,14 @@ def evaluate_sample(args, adapter, index, entry, total):
                     print(f"Skipping cubemap face {face}: no valid GT points", flush=True)
                     continue
                 fit_details = {}
-                if args.model == "lari" and args.lari_alignment == "native":
+                face_started = time.perf_counter()
+                if args.model == "lari" and args.lari_alignment in ("native", "initialized-chamfer"):
                     aligned_face, scale, shift, fit_details = align_lari_pointmap(
                         adapter.last_face_pointmaps[face], vertices, faces,
                         extrinsic, intrinsic, valid_pixels,
+                        refinement_target=(face_target if args.lari_alignment == "initialized-chamfer" else None),
+                        device=args.device, seed=args.seed + index + int(face),
+                        max_iterations=args.alignment_iterations, lr=args.alignment_lr,
                     )
                     aligned_face = sample_points(aligned_face, args.eval_points, args.seed + index)
                 else:
@@ -486,6 +573,12 @@ def evaluate_sample(args, adapter, index, entry, total):
                         device=args.device, seed=args.seed + index + int(face),
                         max_iterations=args.alignment_iterations, lr=args.alignment_lr,
                     )
+                    if args.model == 'worldtracing':
+                        # Fit on bounded samples, but crop the complete aligned
+                        # layered prediction before taking evaluation samples.
+                        aligned_face = np.asarray(cloud) * scale + shift
+                print(f"Aligned face {face}: {len(aligned_face)} points in "
+                      f"{time.perf_counter() - face_started:.1f}s", flush=True)
                 aligned_faces.append(aligned_face)
                 face_alignments[face] = {"scale": scale, "shift": shift.tolist(),
                                          "target_points": len(face_target), **fit_details}
@@ -495,6 +588,21 @@ def evaluate_sample(args, adapter, index, entry, total):
             pred = sample_points(merged_prediction, args.eval_points, args.seed + index)
         alignment_seconds = time.perf_counter() - alignment_started
         metrics_started = time.perf_counter()
+        crop_details = None
+        crop_alignment = None
+        if args.gt_bounds_padding is not None:
+            if face_alignments or erp_alignment is not None:
+                dense_aligned = merged_prediction
+            else:
+                _, scale, shift = align_prediction_to_target(
+                    pred, target, device=args.device, seed=args.seed + index,
+                    max_iterations=args.alignment_iterations, lr=args.alignment_lr,
+                    centered_init=uses_centered_global_alignment(args))
+                crop_alignment = dict(alignment_scale=scale, alignment_shift=shift.tolist())
+                dense_aligned = np.asarray(prediction) * scale + shift
+            dense_aligned, crop_details = crop_to_gt_bounds(
+                dense_aligned, vertices[np.unique(evaluation_faces)], args.gt_bounds_padding)
+            pred = sample_points(dense_aligned, args.eval_points, args.seed + index)
         pred, evaluation = evaluate_point_clouds(
             pred,
             target,
@@ -503,12 +611,22 @@ def evaluate_sample(args, adapter, index, entry, total):
             seed=args.seed + index,
             alignment_iterations=args.alignment_iterations,
             alignment_lr=args.alignment_lr,
-            prealigned=bool(face_alignments),
+            prealigned=bool(face_alignments) or erp_alignment is not None or crop_details is not None,
+            centered_init=uses_centered_global_alignment(args),
         )
+        if crop_alignment is not None:
+            evaluation.update(crop_alignment)
+        if crop_details is not None:
+            evaluation["gt_crop"] = crop_details
+        if erp_alignment is not None:
+            evaluation.update(alignment_scale=erp_alignment["scale"],
+                              alignment_shift=erp_alignment["shift"],
+                              alignment_method=face_alignment_method(args),
+                              erp_alignment=erp_alignment)
         if face_alignments:
             evaluation["face_alignments"] = face_alignments
             evaluation["alignment_method"] = face_alignment_method(args)
-        if args.model == "lari" and args.lari_alignment in ("merged-chamfer", "all-chamfer"):
+        if args.model == "lari" and args.lari_alignment in ("merged-chamfer", "all-chamfer", "initialized-chamfer"):
             evaluation["alignment_method"] = face_alignment_method(args)
             evaluation["empty_value_policy"] = "drop_nonfinite_and_exact_zero_xyz"
         if skipped_faces:
@@ -534,6 +652,7 @@ def evaluate_sample(args, adapter, index, entry, total):
             "sample": sample.key,
             "status": "ok",
             "model": args.model,
+            "gt_bounds_padding": args.gt_bounds_padding,
             "inference_settings": single_image_settings(args),
             "independent_faces": bool(getattr(args, "independent_faces", False)),
             "nova3r_independent_faces": bool(getattr(args, "nova3r_independent_faces", False)),
@@ -548,6 +667,13 @@ def evaluate_sample(args, adapter, index, entry, total):
             },
             **evaluation,
         }
+        if args.model == 'worldtracing':
+            record['native_prediction_points'] = len(prediction)
+            if args.input_projection == 'cubemap':
+                record['native_face_points'] = adapter.native_face_points
+            else:
+                record['alignment_method'] = face_alignment_method(args)
+            record['worldtracing_runtime'] = adapter.runtime_metadata
         if args.save_predictions:
             pred_dir = args.output_dir / "predictions"
             pred_dir.mkdir(exist_ok=True)
@@ -560,7 +686,7 @@ def evaluate_sample(args, adapter, index, entry, total):
                     np.asarray(evaluation["alignment_shift"], dtype=np.float32),
                 )
             else:
-                save_ply(merged_prediction if face_alignments else pred,
+                save_ply(merged_prediction if face_alignments or erp_alignment is not None else pred,
                          pred_dir / f"{sample_stem}_pred_aligned.ply")
         record["timings"]["total_seconds"] = time.perf_counter() - sample_started
     except Exception as exc:
@@ -652,6 +778,8 @@ def main():
         }
         for record in prior_records:
             index = index_by_key.get(record.get("sample"))
+            if index is not None and index % args.num_shards != args.shard_index:
+                continue
             input_matches = (
                 args.input_projection != "erp"
                 or (record.get("erp_preprocessing") == "aspect_preserving_v1"
@@ -659,7 +787,8 @@ def main():
                     and Path(record["input_erp"]).resolve().is_relative_to(args.erp_root.resolve()))
             )
             if (index is not None and record.get("status") == "ok" and input_matches
-                    and (args.model not in ("lari", "volfill")
+                    and record.get("gt_bounds_padding") == args.gt_bounds_padding
+                    and (args.model not in ("lari", "volfill", "worldtracing")
                          or (record.get("model") == args.model
                              and single_image_settings_match(args, record)))
                     and bool(record.get("nova3r_independent_faces", False)) == args.nova3r_independent_faces
@@ -675,7 +804,7 @@ def main():
     indexed_entries = [
         (index, entry)
         for index, entry in enumerate(entries)
-        if index not in ordered_records
+        if index not in ordered_records and index % args.num_shards == args.shard_index
     ]
     if indexed_entries and args.model == "genrecon" and (args.workers > 1 or args.devices):
         completed_records = parallel_records(args, indexed_entries, len(entries))
@@ -692,9 +821,10 @@ def main():
     for index, record in completed_records:
         ordered_records[index] = record
         records = [ordered_records[key] for key in sorted(ordered_records)]
-        results_path.write_text(json.dumps(records, indent=2))
+        atomic_json(results_path, records)
 
     metadata = {
+        "gt_bounds_padding": args.gt_bounds_padding,
         "visibility_protocol": (
             "mesh_raycast_v3_directional: first hit within visibility_tolerance; masked GT faces excluded; regional CD=GT-to-pred mean; "
             "APD=GT coverage; complete CD=symmetric mean; table=cm and percent"
@@ -733,6 +863,8 @@ def main():
                 "pager_projection": "spherical_erp",
             }
         )
+    if args.model == 'worldtracing':
+        metadata['inference_settings'] = single_image_settings(args)
     if args.model in ("lari", "volfill"):
         metadata.update({"checkpoint": getattr(args, f"{args.model}_checkpoint"),
                          "independent_faces": args.independent_faces,
@@ -749,10 +881,10 @@ def main():
         alignment_lr=args.alignment_lr,
         metadata=metadata,
     )
-    if args.independent_faces:
+    if args.independent_faces or uses_erp_pointmap_alignment(args):
         summary["alignment"]["method"] = face_alignment_method(args)
         if args.model == "lari" and args.lari_alignment == "native":
-            summary["alignment"] = {"method": "lari_first_layer_scale_camera_z_shift",
+            summary["alignment"] = {"method": face_alignment_method(args),
                                     "solver": "least_squares", "gt_layers": 1}
     write_evaluation_results(records, summary, args.output_dir)
     print(json.dumps(summary, indent=2))

@@ -20,3 +20,8 @@ eval_results
 # Local dataset archive mounted by train.sh; do not stage its contents.
 /udf_color.zip
 /deps/
+
+# Preserve the reversible script cleanup while keeping other archives local.
+!/archive/
+/archive/*
+!/archive/scripts_cleanup_20261113/

@@ -108,7 +108,7 @@ def parse_args():
     parser.add_argument(
         "--surface-root",
         type=Path,
-        default=Path("/tmp/datasets/sage-10k/udf_colored"),
+        default=Path("/tmp/datasets/sage-10k/udf_color"),
     )
     parser.add_argument(
         "--cubemap-root",

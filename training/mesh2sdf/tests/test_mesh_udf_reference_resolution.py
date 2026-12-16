@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from training.mesh2sdf.tools.mesh_udf.mesh_udf import (
-    _reference_distance_scale, get_mesh_udf_fast,
+    _mc_distance_scale, _reference_distance_scale, get_mesh_udf_fast,
 )
 from training.mesh2sdf.module_options import MeshOptions
 
@@ -38,6 +38,28 @@ class ReferenceResolutionTests(unittest.TestCase):
         for value in (0, 1, 2.5, float('nan'), float('inf')):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _reference_distance_scale((65, 33, 49), value)
+
+    def test_short_last_axis_keeps_physical_cutoff_invariant(self):
+        # Grid (768, 674, 409) with reference_resolution=512 and max(spacing)=2/767:
+        # native kernel uses 2/408, target is 2/511 -> scale must be 511/408.
+        spacing = (2.0 / 767.0,) * 3
+        ref_scale = _reference_distance_scale((768, 674, 409), 512)
+        self.assertAlmostEqual(_mc_distance_scale(409, spacing, ref_scale), 511.0 / 408.0)
+        # Cubic grid with Z == max(resolution) keeps the exact same reference scale.
+        self.assertAlmostEqual(_mc_distance_scale(768, spacing, ref_scale), 511.0 / 767.0)
+        # Anisotropic short-Z grid must not accept a plane that fine cubic grid rejects.
+        options = dict(decoder=ResidualPlane(), latent_vec=None, gradient=False,
+                       device='cpu', streamed_grid=True, query_batch=32768,
+                       surface_threshold=.1, fast_cleanup=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'No surface'):
+                get_mesh_udf_fast(N_MC=(65, 65, 17), grid_bounds=[-1, -1, -.25, 1, 1, .25], **options)
+            _, _, extracted = get_mesh_udf_fast(
+                N_MC=(65, 65, 17), grid_bounds=[-1, -1, -.25, 1, 1, .25],
+                reference_resolution=33, **options,
+            )
+        self.assertGreater(len(extracted.faces), 0)
+        self.assertLess(float(np.abs(extracted.vertices[:, 0] - .13).max()), .02)
 
     def test_tuned_dense_defaults_and_explicit_legacy_overrides(self):
         defaults = MeshOptions.from_config({'mesh_method': 'mesh_udf'})

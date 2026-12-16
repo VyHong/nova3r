@@ -1,10 +1,14 @@
 """Shared sampling helpers for Mesh2SDF datasets."""
 
 import hashlib
+import io
+import os
 from pathlib import Path
+import zipfile
 
 import cv2
 import numpy as np
+from PIL import Image
 import torch
 from torch.utils.data import Dataset
 from torch.utils.data._utils.collate import default_collate
@@ -15,6 +19,10 @@ class SDFDatasetMixin(Dataset):
 
     CUBEMAP_SUBSEQ_IDS = tuple(range(6))
     GT_LATENT_FILENAME_SUFFIX = ""
+    AVAILABLE_MODALITIES = frozenset({
+        "images", "cameras", "surface", "geo_points", "conditioning_latent",
+        "visible_geometry_latent", "image_features", "cubemap_images", "gt_latent",
+    })
 
     def __init__(self, common_conf):
         super().__init__()
@@ -39,6 +47,16 @@ class SDFDatasetMixin(Dataset):
         self.configure_geometry_coordinate_frame(
             getattr(common_conf, "geometry_coordinate_frame", "hunyuan")
         )
+        self.load_visible_geometry_latent = False
+        self.visible_geometry_latent_root = None
+        self.load_cubemap_images = False
+        self.cubemap_image_root = None
+        self._cubemap_zip_pid = None
+        self._cubemap_zip_file = None
+        self.cubemap_fov = 90.0
+        self.cubemap_resolution = 518
+        self.cubemap_include_cls_token = True
+        self.cubemap_patch_size = 14
         if self.sdf_surface_size < 0:
             raise ValueError("sdf_surface_size must be non-negative")
 
@@ -53,6 +71,190 @@ class SDFDatasetMixin(Dataset):
             conversion = transform.new_tensor([1.0, -1.0, -1.0, 1.0])
             return conversion[:, None] * transform
         return transform
+
+    def configure_modalities(
+        self,
+        modalities,
+        *,
+        dataset_label,
+        default_modalities=("images", "cameras", "surface", "geo_points"),
+        load_conditioning_latent=False,
+        conditioning_latent_root=None,
+        load_visible_geometry_latent=False,
+        visible_geometry_latent_root=None,
+        image_feature_root=None,
+        cubemap_image_root=None,
+        cubemap_fov=90.0,
+        cubemap_resolution=518,
+        cubemap_include_cls_token=True,
+        gt_latent_root=None,
+        gt_latent_source="latent",
+    ):
+        if modalities is None:
+            resolved = set(default_modalities)
+            if load_conditioning_latent:
+                resolved.add("conditioning_latent")
+            if load_visible_geometry_latent:
+                resolved.add("visible_geometry_latent")
+            if image_feature_root is not None:
+                resolved.add("image_features")
+        else:
+            resolved = {str(modality) for modality in modalities}
+            unknown = resolved - self.AVAILABLE_MODALITIES
+            if unknown:
+                raise ValueError(
+                    f"Unknown {dataset_label} modalities: {sorted(unknown)}. "
+                    f"Available: {sorted(self.AVAILABLE_MODALITIES)}"
+                )
+        if gt_latent_root is not None:
+            resolved.add("gt_latent")
+        if "gt_latent" in resolved and gt_latent_root is None:
+            raise ValueError("gt_latent_root is required for the gt_latent modality")
+        self.modalities = resolved
+        self.configure_gt_latents(gt_latent_root, gt_latent_source)
+        self.configure_conditioning_latents(
+            "conditioning_latent" in self.modalities, conditioning_latent_root
+        )
+        self.configure_visible_geometry_latents(
+            "visible_geometry_latent" in self.modalities, visible_geometry_latent_root
+        )
+        self.configure_cubemap_images(
+            "cubemap_images" in self.modalities,
+            cubemap_image_root,
+            fov=cubemap_fov,
+            resolution=cubemap_resolution,
+            include_cls_token=cubemap_include_cls_token,
+        )
+        self.image_feature_root = Path(image_feature_root) if image_feature_root is not None else None
+        if "image_features" in self.modalities and (
+            self.image_feature_root is None or not self.image_feature_root.is_dir()
+        ):
+            raise ValueError(f"Image feature root does not exist: {self.image_feature_root}")
+
+    def configure_cubemap_images(
+        self,
+        enabled,
+        root,
+        *,
+        fov=90.0,
+        resolution=518,
+        include_cls_token=True,
+        patch_size=14,
+    ):
+        self.load_cubemap_images = bool(enabled)
+        self.cubemap_image_root = Path(root) if root is not None else None
+        self.cubemap_fov = float(fov)
+        self.cubemap_resolution = int(resolution)
+        self.cubemap_include_cls_token = bool(include_cls_token)
+        self.cubemap_patch_size = int(patch_size)
+        if self.cubemap_resolution < self.cubemap_patch_size or (
+            self.cubemap_resolution % self.cubemap_patch_size != 0
+        ):
+            raise ValueError(
+                f"cubemap_resolution={self.cubemap_resolution} must be a positive "
+                f"multiple of cubemap_patch_size={self.cubemap_patch_size}"
+            )
+        if not np.isfinite(self.cubemap_fov) or not (0.0 < self.cubemap_fov < 180.0):
+            raise ValueError(f"Invalid cubemap_fov={self.cubemap_fov!r}")
+        if self.load_cubemap_images:
+            if self.cubemap_image_root is None:
+                raise ValueError(
+                    "cubemap_image_root is required when modalities contains cubemap_images"
+                )
+            is_zip = (
+                self.cubemap_image_root.is_file()
+                and self.cubemap_image_root.suffix.lower() == ".zip"
+            )
+            if not self.cubemap_image_root.is_dir() and not is_zip:
+                raise ValueError(
+                    f"Cubemap image root does not exist: {self.cubemap_image_root}"
+                )
+            self._cubemap_zip_is_archive = is_zip
+        else:
+            self._cubemap_zip_is_archive = False
+
+    def _get_cubemap_zip(self):
+        pid = os.getpid()
+        if self._cubemap_zip_file is None or self._cubemap_zip_pid != pid:
+            self._cubemap_zip_file = zipfile.ZipFile(self.cubemap_image_root, "r")
+            self._cubemap_zip_pid = pid
+        return self._cubemap_zip_file
+
+    def _load_cubemap_dino_images(self, cube_dir, subseq_ids, *, mask_dir=None):
+        """Load uint8 RGB cubemap faces ordered by ``subseq_ids`` for on-the-fly DINOv2."""
+        cube_dir = Path(cube_dir)
+        selected_faces = tuple(
+            int(face) for face in (self.CUBEMAP_SUBSEQ_IDS if subseq_ids is None else subseq_ids)
+        )
+        zf = self._get_cubemap_zip() if getattr(self, "_cubemap_zip_is_archive", False) else None
+        cube_rel = cube_dir.relative_to(self.cubemap_image_root).as_posix() if zf is not None else None
+        mask_rel = (
+            Path(mask_dir).relative_to(self.cubemap_image_root).as_posix()
+            if (zf is not None and mask_dir is not None)
+            else None
+        )
+        faces = None
+        for slot, face_id in enumerate(selected_faces):
+            if zf is not None:
+                face_member = f"{cube_rel}/{face_id:04d}.jpg"
+                try:
+                    raw_face = zf.read(face_member)
+                except KeyError as exc:
+                    raise FileNotFoundError(
+                        f"Missing cubemap face image in {self.cubemap_image_root}: {face_member}"
+                    ) from exc
+                with Image.open(io.BytesIO(raw_face)) as image:
+                    rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            else:
+                face_path = cube_dir / f"{face_id:04d}.jpg"
+                if not face_path.is_file():
+                    raise FileNotFoundError(f"Missing cubemap face image: {face_path}")
+                with Image.open(face_path) as image:
+                    rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            h, w = rgb.shape[:2]
+            if faces is None:
+                faces = np.empty((len(selected_faces), h, w, 3), dtype=np.uint8)
+            if mask_dir is not None:
+                if zf is not None:
+                    mask_member = f"{mask_rel}/{face_id:04d}.png"
+                    try:
+                        raw_mask = zf.read(mask_member)
+                    except KeyError as exc:
+                        raise FileNotFoundError(
+                            f"Missing cubemap anonymization mask in {self.cubemap_image_root}: {mask_member}"
+                        ) from exc
+                    with Image.open(io.BytesIO(raw_mask)) as mask_image:
+                        mask = np.asarray(mask_image.convert("L"))
+                    mask_label = mask_member
+                else:
+                    mask_path = Path(mask_dir) / f"{face_id:04d}.png"
+                    if not mask_path.is_file():
+                        raise FileNotFoundError(f"Missing cubemap anonymization mask: {mask_path}")
+                    with Image.open(mask_path) as mask_image:
+                        mask = np.asarray(mask_image.convert("L"))
+                    mask_label = mask_path
+                if mask.shape != (h, w):
+                    raise ValueError(f"Mask {mask_label} shape {mask.shape} != {(h, w)}")
+                invalid = mask == 0
+                if invalid.any():
+                    rgb = rgb.copy()
+                    rgb[invalid] = 0
+            faces[slot] = rgb
+
+        tensor = torch.from_numpy(faces).permute(0, 3, 1, 2).contiguous()
+        grid_side = self.cubemap_resolution // self.cubemap_patch_size
+        return {
+            "cubemap_images": tensor,
+            "image_feature_grid_size": torch.tensor([grid_side, grid_side], dtype=torch.long),
+            "image_feature_patch_size": torch.tensor(self.cubemap_patch_size, dtype=torch.long),
+            "image_features_include_cls": torch.tensor(
+                self.cubemap_include_cls_token, dtype=torch.bool
+            ),
+            "image_feature_backbone": torch.tensor(2, dtype=torch.uint8),
+            "image_feature_projection": torch.tensor(1, dtype=torch.uint8),
+            "image_feature_face_indices": torch.tensor(selected_faces, dtype=torch.long),
+            "image_feature_fov": torch.tensor(self.cubemap_fov, dtype=torch.float32),
+        }
 
     def configure_conditioning_latents(self, enabled, root):
         self.load_conditioning_latent = bool(enabled)
@@ -163,16 +365,17 @@ class SDFDatasetMixin(Dataset):
         return tensor.float()
 
     @classmethod
-    def _load_panorama_image_features(cls, checkpoint, path):
-        """Validate panorama features and retain token-layout metadata."""
+    def _load_panorama_image_features(cls, checkpoint, path, *, subseq_ids=None):
+        """Validate equirectangular or cubemap DINO features and retain layout metadata."""
         if not isinstance(checkpoint, dict):
             raise ValueError(f"Panorama feature file must include grid metadata: {path}")
-        if checkpoint.get("projection") != "equirectangular":
-            raise ValueError(f"Expected equirectangular panorama features in {path}")
+        projection = checkpoint.get("projection")
+        if projection not in {"equirectangular", "cubemap"}:
+            raise ValueError(
+                f"Expected equirectangular or cubemap panorama features in {path}, "
+                f"got projection={projection!r}"
+            )
 
-        features = cls._validate_single_latent(
-            checkpoint.get("patch_features"), path, "panorama patch features"
-        )
         grid_size = checkpoint.get("grid_size")
         if not isinstance(grid_size, (list, tuple)) or len(grid_size) != 2:
             raise ValueError(f"Missing two-dimensional grid_size metadata in {path}")
@@ -181,13 +384,7 @@ class SDFDatasetMixin(Dataset):
             raise ValueError(f"Invalid panorama grid_size {grid_size} in {path}")
 
         includes_cls = bool(checkpoint.get("includes_cls_token", False))
-        expected_tokens = grid_size[0] * grid_size[1] + int(includes_cls)
-        if features.shape[0] != expected_tokens:
-            raise ValueError(
-                f"Panorama feature/token metadata mismatch in {path}: got "
-                f"{features.shape[0]} tokens, expected {expected_tokens} from "
-                f"grid_size={grid_size}, includes_cls_token={includes_cls}"
-            )
+        expected_tokens_per_grid = grid_size[0] * grid_size[1] + int(includes_cls)
 
         model_name = str(checkpoint.get("model", "")).lower()
         if "dinov3" in model_name:
@@ -197,11 +394,90 @@ class SDFDatasetMixin(Dataset):
         else:
             raise ValueError(f"Cannot identify DINO backbone from model metadata in {path}")
 
+        raw_patch_size = checkpoint.get("patch_size")
+        if raw_patch_size is None:
+            patch_size = 14 if backbone == 2 else 16
+        else:
+            patch_size = int(raw_patch_size)
+            if patch_size < 1:
+                raise ValueError(f"Invalid patch_size {raw_patch_size!r} in {path}")
+
+        if projection == "equirectangular":
+            features = cls._validate_single_latent(
+                checkpoint.get("patch_features"), path, "panorama patch features"
+            )
+            if features.shape[0] != expected_tokens_per_grid:
+                raise ValueError(
+                    f"Panorama feature/token metadata mismatch in {path}: got "
+                    f"{features.shape[0]} tokens, expected {expected_tokens_per_grid} from "
+                    f"grid_size={grid_size}, includes_cls_token={includes_cls}"
+                )
+            return {
+                "image_features": features,
+                "image_feature_grid_size": torch.tensor(grid_size, dtype=torch.long),
+                "image_feature_patch_size": torch.tensor(patch_size, dtype=torch.long),
+                "image_features_include_cls": torch.tensor(includes_cls, dtype=torch.bool),
+                "image_feature_backbone": torch.tensor(backbone, dtype=torch.uint8),
+                "image_feature_projection": torch.tensor(0, dtype=torch.uint8),
+            }
+
+        raw_features = checkpoint.get("patch_features")
+        if not torch.is_tensor(raw_features):
+            raise ValueError(f"No cubemap patch features tensor found in {path}")
+        if raw_features.ndim != 3:
+            raise ValueError(
+                f"Expected cubemap patch features [F, N, C] in {path}, "
+                f"got {tuple(raw_features.shape)}"
+            )
+        if not torch.isfinite(raw_features).all():
+            raise ValueError(f"Cubemap patch features contain non-finite values: {path}")
+        num_faces, tokens_per_face, embed_dim = raw_features.shape
+        if tokens_per_face != expected_tokens_per_grid:
+            raise ValueError(
+                f"Cubemap feature/token metadata mismatch in {path}: got "
+                f"{tokens_per_face} tokens/face, expected {expected_tokens_per_grid} from "
+                f"grid_size={grid_size}, includes_cls_token={includes_cls}"
+            )
+
+        stored_faces = checkpoint.get("face_indices")
+        if stored_faces is None:
+            stored_faces = tuple(range(num_faces))
+        else:
+            stored_faces = tuple(int(value) for value in stored_faces)
+            if len(stored_faces) != num_faces or len(set(stored_faces)) != num_faces:
+                raise ValueError(
+                    f"Invalid face_indices {stored_faces!r} for {num_faces} faces in {path}"
+                )
+        face_to_slot = {face_id: slot for slot, face_id in enumerate(stored_faces)}
+
+        if subseq_ids is None:
+            selected_faces = stored_faces
+        else:
+            selected_faces = tuple(int(value) for value in subseq_ids)
+            if not selected_faces:
+                raise ValueError("subseq_ids cannot be empty for cubemap features")
+            missing_faces = [face for face in selected_faces if face not in face_to_slot]
+            if missing_faces:
+                raise ValueError(
+                    f"Requested cubemap faces {missing_faces} not present in {path} "
+                    f"(available: {stored_faces})"
+                )
+
+        slot_indices = [face_to_slot[face_id] for face_id in selected_faces]
+        features = raw_features[slot_indices].reshape(-1, embed_dim).float().contiguous()
+        fov = float(checkpoint.get("fov", 90.0))
+        if not np.isfinite(fov) or not (0.0 < fov < 180.0):
+            raise ValueError(f"Invalid cubemap fov {fov!r} in {path}")
+
         return {
             "image_features": features,
             "image_feature_grid_size": torch.tensor(grid_size, dtype=torch.long),
+            "image_feature_patch_size": torch.tensor(patch_size, dtype=torch.long),
             "image_features_include_cls": torch.tensor(includes_cls, dtype=torch.bool),
             "image_feature_backbone": torch.tensor(backbone, dtype=torch.uint8),
+            "image_feature_projection": torch.tensor(1, dtype=torch.uint8),
+            "image_feature_face_indices": torch.tensor(selected_faces, dtype=torch.long),
+            "image_feature_fov": torch.tensor(fov, dtype=torch.float32),
         }
 
     @staticmethod

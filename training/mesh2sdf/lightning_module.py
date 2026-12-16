@@ -3,46 +3,44 @@ from training.mesh2sdf.empty_space_sampling import append_horizontal_empty_point
 
 import hashlib
 import json
+import os
+from pathlib import Path
 import traceback
+
+import numpy as np
 import pytorch_lightning as pl
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchmetrics import MeanMetric, SumMetric
-from scripts.inference.demo_nova3r import render_360_video
-from nova3r.heads.hunyuan_model.autoencoders.model import DiagonalGaussianDistribution
-from nova3r.losses import L21, FMVelocity, Pts3D_Regr3D_CD_V4, ReconstructionLoss, SDFReconstructionLoss, MSE
+
 from eval.baselines.common import (
     SageSample,
+    build_evaluation_summary,
+    compute_visibility_metrics,
+    evaluate_point_clouds,
     load_visibility_geometry,
     panorama_visibility_mask,
-    compute_visibility_metrics,
-    build_evaluation_summary,
-    evaluate_point_clouds,
     sample_mesh_surface,
     sample_points,
     write_evaluation_results,
 )
-
 from nova3r.heads.hunyuan_model.pipelines import (
     colorize_trimesh_vertices,
     export_to_trimesh,
 )
-from nova3r.utils.batch_debug import save_batch_debug
-import os
-import sys
-from pathlib import Path
-import numpy as np
-import matplotlib.pyplot as plt
-
-import math
-from torch.optim.lr_scheduler import LRScheduler
-
-from training.mesh2sdf.tools.mesh_udf.mesh_udf import get_mesh_udf_fast
+from nova3r.losses import MSE, SDFReconstructionLoss
+from scripts.inference.demo_nova3r import render_360_video
 from training.mesh2sdf.module_options import (
     EvaluationOptions,
     MeshOptions,
     ValidationOptions,
+)
+from training.mesh2sdf.tools.mesh_udf.mesh_udf import get_mesh_udf_fast
+from training.utils.checkpoint_utils import (
+    cast_adam_moments,
+    remove_frozen_vae_state,
+    restore_frozen_vae_state,
 )
 from training.utils.lr_scheduler import scheduler_step_counts
 from training.utils.module_setup import (
@@ -50,11 +48,6 @@ from training.utils.module_setup import (
     OptimizerOptions,
     build_frozen_shape_decoder,
     freeze_layers,
-)
-from training.utils.checkpoint_utils import (
-    cast_adam_moments,
-    remove_frozen_vae_state,
-    restore_frozen_vae_state,
 )
 
 
@@ -147,8 +140,55 @@ class Mesh2SDFLightningModule(pl.LightningModule):
         self.validation_options = ValidationOptions.from_config(cfg)
         self.mesh_options = MeshOptions.from_config(cfg)
         self.evaluation_options = EvaluationOptions.from_config(cfg)
+        bounds_head_ckpt = cfg.get("bounds_head_ckpt")
+        if bounds_head_ckpt:
+            decoder = self._latent_decoder()
+            if decoder is None or not hasattr(decoder, "load_bounds_head"):
+                raise RuntimeError("bounds_head_ckpt requires a ShapeVAE decoder with load_bounds_head()")
+            head = decoder.load_bounds_head(bounds_head_ckpt, map_location="cpu")
+            head.eval()
+            for param in head.parameters():
+                param.requires_grad_(False)
         self._validation_lpips_evaluator = None
+        self._dinov2_encoder_holder = []
+        self._dinov2_cfg = cfg.get("on_the_fly_dinov2", None)
         self._init_flow_metrics()
+
+    def _get_dinov2_encoder(self):
+        if not self._dinov2_encoder_holder:
+            from nova3r.models.dinov2_cubemap_encoder import Dinov2CubemapEncoder
+
+            dino_cfg = self._dinov2_cfg or {}
+            dtype_name = str(dino_cfg.get("dtype", "bfloat16"))
+            dtype = getattr(torch, dtype_name)
+            encoder = Dinov2CubemapEncoder(
+                model_id=str(dino_cfg.get("model_id", "facebook/dinov2-large")),
+                cache_dir=dino_cfg.get("cache_dir", None),
+                resolution=int(dino_cfg.get("resolution", 518)),
+                include_cls_token=bool(dino_cfg.get("include_cls_token", True)),
+                dtype=dtype,
+            )
+            encoder.to_device(self.device)
+            self._dinov2_encoder_holder.append(encoder)
+        encoder = self._dinov2_encoder_holder[0]
+        if encoder.cls_token.device != self.device:
+            encoder.to_device(self.device)
+        return encoder
+
+    def _populate_on_the_fly_image_features(self, batch):
+        if "image_features" in batch or "cubemap_images" not in batch:
+            return batch
+        encoder = self._get_dinov2_encoder()
+        dino_cfg = self._dinov2_cfg or {}
+        max_faces_per_chunk = int(dino_cfg.get("max_faces_per_chunk", 36))
+        tokens = encoder.encode_cubemap(
+            batch["cubemap_images"],
+            max_faces_per_chunk=max_faces_per_chunk,
+        )
+        updated = dict(batch)
+        updated["image_features"] = tokens
+        updated.pop("cubemap_images", None)
+        return updated
 
     def _init_flow_metrics(self):
         self.flow_bucket_velocity_mse = nn.ModuleDict()
@@ -248,6 +288,7 @@ class Mesh2SDFLightningModule(pl.LightningModule):
                 batch, self.horizontal_empty_points, self.model.sdf_label_scale,
                 vertical_axis=self.empty_space_vertical_axis,
             )
+        batch = self._populate_on_the_fly_image_features(batch)
         loss, details, _ = self.model.lightning_forward(
             batch,
             self.train_criterion,
@@ -273,6 +314,7 @@ class Mesh2SDFLightningModule(pl.LightningModule):
         if not hasattr(self, "val_batch_to_log") or self.val_batch_to_log is None:
             self.val_batch_to_log = batch  # Store the first batch for logging at epoch end
 
+        batch = self._populate_on_the_fly_image_features(batch)
         loss, details, _ = self.model.lightning_forward(
             batch,
             self.val_criterion,
@@ -365,6 +407,7 @@ class Mesh2SDFLightningModule(pl.LightningModule):
             self.val_batch_to_log,
             self.validation_options.num_save,
         )
+        val_batch_to_log = self._populate_on_the_fly_image_features(val_batch_to_log)
 
         sampling_kwargs = {}
         if hasattr(self.model, "forward_with_cfg"):
@@ -387,13 +430,6 @@ class Mesh2SDFLightningModule(pl.LightningModule):
             sample_dir = f"{self.current_log_dir}/val_points/epoch_{self.current_epoch}"
             os.makedirs(sample_dir, exist_ok=True)
 
-            # save_batch_debug(
-            #     val_batch_to_log,
-            #     sample_dir,
-            #     max_samples=self.validation_options.num_save,
-            #     batched=True,
-            # )
-
             meshes_to_render = []
             colored_meshes_to_evaluate = []
             validation_evaluations = []
@@ -402,7 +438,7 @@ class Mesh2SDFLightningModule(pl.LightningModule):
 
                 mesh_dir = os.path.join(
                     sample_dir,
-                    f"{val_batch_to_log["seq_name"][sample_idx]}_{val_batch_to_log["id"][sample_idx]}_{val_batch_to_log["subseq_ids"][sample_idx][0]}",
+                    f"{val_batch_to_log['seq_name'][sample_idx]}_{val_batch_to_log['id'][sample_idx]}_{val_batch_to_log['subseq_ids'][sample_idx][0]}",
                 )
                 os.makedirs(mesh_dir, exist_ok=True)
                 try:
@@ -426,43 +462,20 @@ class Mesh2SDFLightningModule(pl.LightningModule):
 
                     sample_name = f"validation_sample_{sample_idx}"
                     try:
-                        sample_name = self._test_sample_name(
-                            val_batch_to_log,
-                            sample_idx,
-                        )
+                        sample_name = self._test_sample_name(val_batch_to_log, sample_idx)
                         seed = self._test_sample_seed(sample_name)
-                        world_scale = self._surface_world_scale(
-                            val_batch_to_log,
-                            sample_idx,
-                        )
-                        target = val_batch_to_log["surface"][sample_idx, :, :3].detach().float().cpu().numpy()
-                        target = sample_points(
-                            target * world_scale,
-                            self.evaluation_options.points,
-                            seed,
-                        )
-                        pred = sample_mesh_surface(
-                            np.asarray(mesh.vertices) * world_scale,
-                            mesh.faces,
-                            self.evaluation_options.points or len(target),
-                            seed,
-                        )
-                        with torch.autocast(
-                            device_type=self.device.type,
-                            enabled=False,
-                        ):
-                            _, evaluation = evaluate_point_clouds(
-                                pred,
-                                target,
-                                thresholds=self.evaluation_options.fscore_thresholds,
-                                device=str(self.device),
+                        world_scale = self._surface_world_scale(val_batch_to_log, sample_idx)
+                        with torch.autocast(device_type=self.device.type, enabled=False):
+                            _, evaluation = self._evaluate_mesh_geometry(
+                                np.asarray(mesh.vertices) * world_scale,
+                                mesh.faces,
+                                val_batch_to_log["surface"][sample_idx, :, :3],
+                                world_scale=world_scale,
                                 seed=seed,
-                                alignment_iterations=self.evaluation_options.alignment_iterations,
-                                alignment_lr=self.evaluation_options.alignment_lr,
                             )
                         validation_evaluations.append(evaluation)
                     except Exception as exc:
-                        self.print(f"Validation metric calculation failed for " f"{sample_name}: {exc}")
+                        self.print(f"Validation metric calculation failed for {sample_name}: {exc}")
 
         self._log_validation_reconstruction_metrics(validation_evaluations)
         self._log_validation_lpips(
@@ -478,12 +491,41 @@ class Mesh2SDFLightningModule(pl.LightningModule):
 
         self.val_batch_to_log = None
 
+    def _compute_sample_lpips(self, mesh, batch, sample_idx, sample_dir):
+        """Render one colored mesh in its input cameras, save lpips.json, and return stats."""
+        required = ("images", "intrinsics", "extrinsics")
+        missing = [name for name in required if name not in batch]
+        if missing:
+            raise ValueError("the batch is missing " + ", ".join(missing))
+
+        if self._validation_lpips_evaluator is None:
+            from training.mesh2sdf.validation_rgb import ValidationLPIPSEvaluator
+
+            self._validation_lpips_evaluator = ValidationLPIPSEvaluator(
+                self.validation_options.rgb_lpips_net,
+                self.device,
+                self.validation_options.rgb_ray_chunk_size,
+            )
+
+        scores = self._validation_lpips_evaluator.evaluate(
+            mesh,
+            batch,
+            sample_idx,
+            sample_dir / "rgb_views",
+        )
+        result = {
+            "mean": float(np.mean(scores)),
+            "views": scores,
+            "net": self.validation_options.rgb_lpips_net,
+        }
+        (sample_dir / "lpips.json").write_text(json.dumps(result, indent=2) + "\n")
+        return result
+
     def _log_validation_lpips(self, meshes, batch):
         """Render colored validation meshes in their input cameras and log LPIPS."""
         if not meshes:
             return
-        required = ("images", "intrinsics", "extrinsics")
-        missing = [name for name in required if name not in batch]
+        missing = [name for name in ("images", "intrinsics", "extrinsics") if name not in batch]
         if missing:
             self.print(
                 "Skipping validation LPIPS because the validation batch is missing "
@@ -492,37 +534,10 @@ class Mesh2SDFLightningModule(pl.LightningModule):
             return
 
         try:
-            if self._validation_lpips_evaluator is None:
-                from training.mesh2sdf.validation_rgb import ValidationLPIPSEvaluator
-
-                self._validation_lpips_evaluator = ValidationLPIPSEvaluator(
-                    self.validation_options.rgb_lpips_net,
-                    self.device,
-                    self.validation_options.rgb_ray_chunk_size,
-                )
-
-            sample_scores = []
-            for mesh, mesh_dir, sample_idx in meshes:
-                scores = self._validation_lpips_evaluator.evaluate(
-                    mesh,
-                    batch,
-                    sample_idx,
-                    mesh_dir / "rgb_views",
-                )
-                sample_score = float(np.mean(scores))
-                sample_scores.append(sample_score)
-                (mesh_dir / "lpips.json").write_text(
-                    json.dumps(
-                        {
-                            "mean": sample_score,
-                            "views": scores,
-                            "net": self.validation_options.rgb_lpips_net,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-
+            sample_scores = [
+                self._compute_sample_lpips(mesh, batch, sample_idx, mesh_dir)["mean"]
+                for mesh, mesh_dir, sample_idx in meshes
+            ]
             self.log(
                 "val_lpips",
                 float(np.mean(sample_scores)),
@@ -534,6 +549,27 @@ class Mesh2SDFLightningModule(pl.LightningModule):
         except Exception as exc:
             self.print(f"Validation LPIPS calculation failed: {exc}")
             traceback.print_exc()
+
+    def _evaluate_mesh_geometry(self, pred_vertices, pred_faces, surface_xyz, *, world_scale, seed, target=None):
+        """Sample surface points and run Chamfer/F-score alignment evaluation."""
+        if target is None:
+            target = surface_xyz.detach().float().cpu().numpy()
+            target = sample_points(target * world_scale, self.evaluation_options.points, seed)
+        pred = sample_mesh_surface(
+            pred_vertices,
+            pred_faces,
+            self.evaluation_options.points or len(target),
+            seed,
+        )
+        return evaluate_point_clouds(
+            pred,
+            target,
+            thresholds=self.evaluation_options.fscore_thresholds,
+            device=str(self.device),
+            seed=seed,
+            alignment_iterations=self.evaluation_options.alignment_iterations,
+            alignment_lr=self.evaluation_options.alignment_lr,
+        )
 
     def _log_validation_reconstruction_metrics(self, evaluations):
         """Log means over the meshes reconstructed for validation previews."""
@@ -577,7 +613,7 @@ class Mesh2SDFLightningModule(pl.LightningModule):
             return decoder.decode(latents)
         return latents
 
-    def mesh_from_latents(self, latent_batch, sample_idx, bounds, decoder, method=None, artifact_dir=None, world_scale=1.0):
+    def mesh_from_latents(self, latent_batch, sample_idx, bounds, decoder, method=None):
         original_decoder = decoder
         oriented_frame = bounds if isinstance(bounds, OrientedMeshBounds) else None
         snug_clip_frame = None
@@ -593,14 +629,12 @@ class Mesh2SDFLightningModule(pl.LightningModule):
         method = self.mesh_options.method if method is None else method
         mesh = None
         if method == "latent2mesh":
-            mc_level = self._resolve_mesh_mc_level(
-                bounds,
-                self.mesh_options.octree_resolution,
-            )
-
+            mc_level = self._resolve_mesh_mc_level(bounds, self.mesh_options.octree_resolution)
             if isinstance(self.mesh_options.level, str):
-                self.print(f"Auto mesh_mc_level={mc_level:.6g} " f"for bounds extent={float(np.max(bounds[3:] - bounds[:3])):.6g}, ")
-
+                self.print(
+                    f"Auto mesh_mc_level={mc_level:.6g} "
+                    f"for bounds extent={float(np.max(bounds[3:] - bounds[:3])):.6g}, "
+                )
             mesh_outputs = decoder.latents2mesh(
                 latent_batch[sample_idx : sample_idx + 1],
                 output_type="trimesh",
@@ -654,129 +688,6 @@ class Mesh2SDFLightningModule(pl.LightningModule):
                     )
                 if mesh is not None:
                     mesh = udf_decoder.mesh_to_world(mesh)
-        elif method == "dualmeshudf":
-            from training.mesh2sdf.tools.dual_mesh_udf import extract_dual_mesh_udf
-
-            # Lightning's test loop uses inference mode, while DualMeshUDF
-            # needs spatial derivatives of the learned unsigned field.
-            with torch.inference_mode(False), torch.enable_grad():
-                latent_target = (
-                    latent_batch[sample_idx : sample_idx + 1]
-                    .float()
-                    .detach()
-                    .clone()
-                )
-                mesh = extract_dual_mesh_udf(
-                    decoder.geo_decoder,
-                    latent_target,
-                    bounds,
-                    max_depth=self.mesh_options.dualmesh_max_depth,
-                    batch_size=self.mesh_options.dualmesh_batch_size,
-                    reliability_threshold=self.mesh_options.dualmesh_reliability_threshold,
-                    subdivision_threshold=self.mesh_options.dualmesh_subdivision_threshold,
-                    projection_threshold=self.mesh_options.dualmesh_projection_threshold,
-                    qef_threshold=self.mesh_options.dualmesh_qef_threshold,
-                )
-        elif method == "dcx":
-            from training.mesh2sdf.tools.dcx_udf import extract_dcx_udf
-
-            with torch.inference_mode(False), torch.enable_grad():
-                latent_target = latent_batch[sample_idx : sample_idx + 1].float().detach().clone()
-                udf_decoder = UDFGeoDecoderAdapter(decoder.geo_decoder, latent_target, bounds)
-                mesh = extract_dcx_udf(
-                    udf_decoder,
-                    resolution=int(self.cfg.get("mesh_dcx_resolution", 128)),
-                    iterations=int(self.cfg.get("mesh_dcx_iterations", 25)),
-                    max_batch=int(self.cfg.get("mesh_dcx_max_batch", 262144)),
-                    threshold=float(self.cfg.get("mesh_dcx_threshold", 0.005)),
-                    learning_rate=float(self.cfg.get("mesh_dcx_learning_rate", 0.0005)),
-                    warm_up_end=int(self.cfg.get("mesh_dcx_warm_up_end", 25)),
-                    scan_block_size=int(self.cfg.get("mesh_dcx_scan_block_size", 1)),
-                    scan_lipschitz_safety=float(self.cfg.get("mesh_dcx_scan_lipschitz_safety", 1.5)),
-                    projection_batch_size=int(self.cfg.get("mesh_dcx_projection_batch_size", 50000)),
-                )
-                mesh = udf_decoder.mesh_to_world(mesh)
-        elif method == "mind":
-            try:
-                from mind import MIND
-            except ImportError as exc:
-                raise ImportError("MIND must be installed in the test environment (pip install -e third_party/MIND)") from exc
-            with torch.inference_mode(False), torch.enable_grad():
-                latent_target = latent_batch[sample_idx : sample_idx + 1].float().detach().clone()
-                udf_decoder = UDFGeoDecoderAdapter(decoder.geo_decoder, latent_target, bounds)
-
-                def query_udf(points):
-                    return udf_decoder(points)
-
-                half_extents = udf_decoder.grid_half_extents.detach().cpu().numpy()
-                extractor = MIND(
-                    query_udf,
-                    self.mesh_options.mind_resolution,
-                    r2=self.mesh_options.mind_r2,
-                    sample_pc_iter=self.mesh_options.mind_sample_iterations,
-                    max_iter=self.mesh_options.mind_mesh_iterations,
-                    bound_min=-half_extents,
-                    bound_max=half_extents,
-                )
-                try:
-                    point_cloud = extractor.generate_pointcloud_mesh_op(sample_num=self.mesh_options.mind_sample_points)
-                except AttributeError as exc:
-                    if "'NoneType' object has no attribute 'sample'" not in str(exc) or extractor.u is None:
-                        raise
-                    field_min = float(np.min(extractor.u))
-                    field_max = float(np.max(extractor.u))
-                    raise ValueError(
-                        f"MIND found no initial isosurface at mesh_mind_r2={self.mesh_options.mind_r2:g}; "
-                        f"sampled UDF range is [{field_min:.6g}, {field_max:.6g}]. "
-                        "Choose a cutoff strictly inside this range."
-                    ) from exc
-                mesh, face_label = extractor.extract_mesh(point_cloud)
-                if artifact_dir is not None:
-                    raw_mesh = udf_decoder.mesh_to_world(mesh.copy())
-                    if oriented_frame is not None:
-                        raw_mesh = oriented_frame.transform_mesh(raw_mesh)
-                    raw_mesh.vertices = np.asarray(raw_mesh.vertices) * world_scale
-                    raw_mesh.export(Path(artifact_dir) / "mind_before_postprocess.ply")
-                self.print(f"MIND extracted {len(mesh.vertices)} vertices and {len(mesh.faces)} faces")
-                mesh, face_label = extractor.postprocess_mesh(mesh, face_label)
-                if artifact_dir is not None:
-                    post_mesh = udf_decoder.mesh_to_world(mesh.copy())
-                    if oriented_frame is not None:
-                        post_mesh = oriented_frame.transform_mesh(post_mesh)
-                    post_mesh.vertices = np.asarray(post_mesh.vertices) * world_scale
-                    post_mesh.export(Path(artifact_dir) / "mind_after_postprocess.ply")
-                self.print(f"MIND postprocessing kept {len(mesh.vertices)} vertices and {len(mesh.faces)} faces")
-                mesh = udf_decoder.mesh_to_world(extractor.op_msdf_mesh(mesh, face_label))
-        elif method == "nsdudf":
-            from training.mesh2sdf.tools.nsdudf import extract_nsdudf
-
-            with torch.inference_mode(False), torch.enable_grad():
-                latent_target = latent_batch[sample_idx : sample_idx + 1].float().detach().clone()
-                udf_decoder = UDFGeoDecoderAdapter(decoder.geo_decoder, latent_target, bounds)
-                mesh = extract_nsdudf(
-                    udf_decoder,
-                    resolution=int(self.cfg.get("mesh_nsdudf_resolution", 129)),
-                    query_batch=int(self.cfg.get("mesh_nsdudf_query_batch_size", 10000)),
-                    max_avg_distance_factor=float(self.cfg.get("mesh_nsdudf_max_avg_factor", 1.2)),
-                    max_max_distance_factor=float(self.cfg.get("mesh_nsdudf_max_max_factor", 2.0)),
-                    target_faces=self.cfg.get("mesh_nsdudf_target_faces", None),
-                )
-                mesh = udf_decoder.mesh_to_world(mesh)
-        elif method == "hrudf":
-            from training.mesh2sdf.tools.hrudf import extract_hrudf
-
-            with torch.inference_mode(False), torch.enable_grad():
-                latent_target = latent_batch[sample_idx : sample_idx + 1].float().detach().clone()
-                udf_decoder = UDFGeoDecoderAdapter(decoder.geo_decoder, latent_target, bounds)
-                mesh = extract_hrudf(
-                    udf_decoder,
-                    resolution=int(self.cfg.get("mesh_hrudf_resolution", 129)),
-                    query_batch=int(self.cfg.get("mesh_hrudf_query_batch_size", 10000)),
-                    recursions=int(self.cfg.get("mesh_hrudf_recursions", 5)),
-                    max_avg_distance_factor=self.cfg.get("mesh_hrudf_max_avg_factor", None),
-                    max_max_distance_factor=self.cfg.get("mesh_hrudf_max_max_factor", None),
-                )
-                mesh = udf_decoder.mesh_to_world(mesh)
         else:
             raise ValueError(f"Unknown mesh extraction method: {method}")
 
@@ -813,14 +724,6 @@ class Mesh2SDFLightningModule(pl.LightningModule):
         if isinstance(value, list):
             return [Mesh2SDFLightningModule._slice_batch_value(item, max_elements) for item in value]
         return value
-
-    @staticmethod
-    def _surface_bounds(surface, padding_fraction=0.05):
-        points = surface[..., :3]
-        minimum = points.min(dim=0).values.detach().cpu().numpy()
-        maximum = points.max(dim=0).values.detach().cpu().numpy()
-        padding = (maximum - minimum) * padding_fraction
-        return np.concatenate([minimum - padding, maximum + padding])
 
     def _reconstruction_bounds(self, surface):
         if self.mesh_options.bounds is not None:
@@ -906,50 +809,59 @@ class Mesh2SDFLightningModule(pl.LightningModule):
         """Render one colored test mesh and return its mean/per-view LPIPS."""
         if not self.validation_options.rgb_lpips:
             return None
+        return self._compute_sample_lpips(mesh, batch, sample_idx, sample_dir)
 
-        required = ("images", "intrinsics", "extrinsics")
-        missing = [name for name in required if name not in batch]
-        if missing:
-            raise ValueError(
-                "the test batch is missing " + ", ".join(missing)
-            )
+    def _predict_bounds_with_head(self, decoder, latent, gt_surface, bounds_head_ckpt, sample_name, inference_dtype):
+        from nova3r.heads.hunyuan_model.autoencoders.bounds_head import bounds_iou_and_giou_3d
 
-        if self._validation_lpips_evaluator is None:
-            from training.mesh2sdf.validation_rgb import ValidationLPIPSEvaluator
-
-            self._validation_lpips_evaluator = ValidationLPIPSEvaluator(
-                self.validation_options.rgb_lpips_net,
-                self.device,
-                self.validation_options.rgb_ray_chunk_size,
-            )
-
-        scores = self._validation_lpips_evaluator.evaluate(
-            mesh,
-            batch,
-            sample_idx,
-            sample_dir / "rgb_views",
+        with torch.no_grad(), torch.autocast(
+            device_type=self.device.type,
+            dtype=inference_dtype if inference_dtype in (torch.float16, torch.bfloat16) else torch.bfloat16,
+            enabled=inference_dtype in (torch.float16, torch.bfloat16),
+        ):
+            raw_bounds_t = decoder.decode_bounds(latent, padding=0.0)[0].detach().float().cpu()
+            padded_bounds_t = decoder.decode_bounds(
+                latent, padding=self.mesh_options.bounds_padding
+            )[0].detach().float().cpu()
+        bounds = padded_bounds_t.numpy()
+        gt_pts = gt_surface[:, :3].detach().float().cpu()
+        gt_box_t = torch.cat([gt_pts.amin(dim=0), gt_pts.amax(dim=0)], dim=0)
+        pred_iou, pred_giou = bounds_iou_and_giou_3d(raw_bounds_t.unsqueeze(0), gt_box_t.unsqueeze(0))
+        inside_padded = ((gt_pts >= padded_bounds_t[:3]) & (gt_pts <= padded_bounds_t[3:])).all(dim=-1)
+        gt_outside_frac = float((~inside_padded).float().mean().item())
+        self.print(
+            f"[{sample_name}] SceneBoundsHead (+{self.mesh_options.bounds_padding:.0%} pad): "
+            f"unpadded IoU={float(pred_iou.item())*100:.2f}%, "
+            f"GT pts outside padded box={gt_outside_frac*100:.2f}%"
         )
-        result = {
-            "mean": float(np.mean(scores)),
-            "views": scores,
-            "net": self.validation_options.rgb_lpips_net,
+        return bounds, {
+            "bounds_source": f"SceneBoundsHead ({bounds_head_ckpt})",
+            "bounds_padding": float(self.mesh_options.bounds_padding),
+            "predicted_bounds_unpadded": raw_bounds_t.tolist(),
+            "predicted_bounds_padded": bounds.tolist(),
+            "gt_surface_bounds_unpadded": gt_box_t.tolist(),
+            "predicted_bounds_iou_3d": float(pred_iou.item()),
+            "predicted_bounds_giou_3d": float(pred_giou.item()),
+            "gt_outside_predicted_bounds_fraction": gt_outside_frac,
         }
-        (sample_dir / "lpips.json").write_text(
-            json.dumps(result, indent=2) + "\n"
-        )
-        return result
 
     def test_step(self, batch, batch_idx):
         batch = self.normalize_surface_and_geo_points(
             batch,
             mode=self.validation_options.normalization,
         )
+        batch = self._populate_on_the_fly_image_features(batch)
 
         sampling_kwargs = {}
         if hasattr(self.model, "forward_with_cfg"):
             sampling_kwargs["guidance_scale"] = float(self.cfg.get("test_guidance_scale", 1.0))
 
-        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
+        inference_dtype = next(self.model.parameters()).dtype
+        with torch.autocast(
+            device_type=self.device.type,
+            dtype=inference_dtype if inference_dtype in (torch.float16, torch.bfloat16) else torch.bfloat16,
+            enabled=inference_dtype in (torch.float16, torch.bfloat16),
+        ):
             _, _, latents = self.model.lightning_forward(
                 batch,
                 self.val_criterion,
@@ -981,7 +893,19 @@ class Mesh2SDFLightningModule(pl.LightningModule):
             record = {"sample": sample_name, "rank": self.global_rank}
 
             try:
-                bounds = self._reconstruction_bounds(batch["surface"][sample_idx])
+                bounds_head_ckpt = self.cfg.get("bounds_head_ckpt")
+                if bounds_head_ckpt and getattr(decoder, "bounds_head", None) is not None:
+                    bounds, bounds_meta = self._predict_bounds_with_head(
+                        decoder,
+                        latents[sample_idx : sample_idx + 1],
+                        batch["surface"][sample_idx],
+                        bounds_head_ckpt,
+                        sample_name,
+                        inference_dtype,
+                    )
+                    record.update(bounds_meta)
+                else:
+                    bounds = self._reconstruction_bounds(batch["surface"][sample_idx])
                 world_scale = self._surface_world_scale(batch, sample_idx)
 
                 mesh = self.mesh_from_latents(
@@ -990,8 +914,6 @@ class Mesh2SDFLightningModule(pl.LightningModule):
                     bounds,
                     decoder,
                     method=self.mesh_options.method,
-                    artifact_dir=sample_dir,
-                    world_scale=world_scale,
                 )
                 clip_bounds = self.cfg.get("test_mesh_clip_bounds")
                 if mesh is not None and clip_bounds is not None:
@@ -1007,26 +929,18 @@ class Mesh2SDFLightningModule(pl.LightningModule):
 
                 if getattr(decoder, "rgb_decoder", None) is not None:
                     try:
-                        lpips = self._evaluate_test_lpips(
-                            mesh,
-                            batch,
-                            sample_idx,
-                            sample_dir,
-                        )
+                        lpips = self._evaluate_test_lpips(mesh, batch, sample_idx, sample_dir)
                         if lpips is not None:
                             record["lpips"] = lpips["mean"]
                             record["lpips_views"] = lpips["views"]
                     except Exception as exc:
                         record["lpips_error"] = str(exc)
-                        self.print(
-                            f"Test LPIPS calculation failed for {sample_name}: {exc}"
-                        )
+                        self.print(f"Test LPIPS calculation failed for {sample_name}: {exc}")
                         traceback.print_exc()
 
                 seed = self._test_sample_seed(sample_name)
-                target = batch["surface"][sample_idx, :, :3].detach().float().cpu().numpy()
                 target = sample_points(
-                    target * world_scale,
+                    batch["surface"][sample_idx, :, :3].detach().float().cpu().numpy() * world_scale,
                     self.evaluation_options.points,
                     seed,
                 )
@@ -1035,20 +949,13 @@ class Mesh2SDFLightningModule(pl.LightningModule):
                     target, visibility, visibility_mesh = self._test_visibility_target(
                         batch, sample_idx, seed, self.evaluation_options.points or len(target),
                     )
-                pred = sample_mesh_surface(
+                aligned, evaluation = self._evaluate_mesh_geometry(
                     world_mesh.vertices,
                     world_mesh.faces,
-                    self.evaluation_options.points or len(target),
-                    seed,
-                )
-                aligned, evaluation = evaluate_point_clouds(
-                    pred,
-                    target,
-                    thresholds=self.evaluation_options.fscore_thresholds,
-                    device=str(self.device),
+                    batch["surface"][sample_idx, :, :3],
+                    world_scale=world_scale,
                     seed=seed,
-                    alignment_iterations=self.evaluation_options.alignment_iterations,
-                    alignment_lr=self.evaluation_options.alignment_lr,
+                    target=target,
                 )
                 # Save the same GT-aligned geometry used to compute metrics.
                 # LPIPS and alignment fitting above still use the raw prediction.
@@ -1176,12 +1083,9 @@ class Mesh2SDFLightningModule(pl.LightningModule):
             warmup_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.02, total_iters=warmup_steps)
             scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup_scheduler, scheduler], milestones=[warmup_steps])
 
-        plateau = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=1000)
-
         return [optimizer], [
             {
                 "scheduler": scheduler,
                 "interval": "step",
-            },
-            {"scheduler": plateau, "monitor": "train_loss_epoch", "interval": "epoch"},
+            }
         ]

@@ -4,7 +4,7 @@ set -euo pipefail
 benchmark_model=${1:-all}
 benchmark_dataset=${2:-all}
 benchmark_extra_args=("${@:3}")
-case "$benchmark_model" in lari|nova3r|volfill|all) ;; *) echo 'Unknown model' >&2; exit 2;; esac
+case "$benchmark_model" in lari|nova3r|volfill|worldtracing|all) ;; *) echo 'Unknown model' >&2; exit 2;; esac
 case "$benchmark_dataset" in scannetpp|sage10k|3dfront|all) ;; *) echo 'Unknown dataset' >&2; exit 2;; esac
 cd "$(dirname "$0")/../.."
 export HF_HOME="${HF_HOME:-$PWD/checkpoints/hf_baselines}"
@@ -53,13 +53,13 @@ for benchmark_method in "${benchmark_models[@]}"; do
         benchmark_split=data/sage-10k/final_test_list.json
         benchmark_erp=/tmp/datasets/sage-10k/panorama-scenes
         benchmark_pose=/mnt/projects/theses/vyhong/sage-10k/poses
-        benchmark_scene=/tmp/datasets/sage-10k/udf
+        benchmark_scene=/tmp/datasets/sage-10k/udf_color
         benchmark_mesh=/tmp/datasets/sage-10k/panorama-scenes ;;
       3dfront)
         benchmark_split=data/3dfront/final_test_list.json
         benchmark_erp=/tmp/datasets/3dfront/panorama_scenes
         benchmark_pose=$benchmark_erp
-        benchmark_scene=/tmp/datasets/3dfront/better_udf
+        benchmark_scene=/tmp/datasets/3dfront/udf_color
         benchmark_mesh=$benchmark_erp ;;
     esac
     if [[ "$benchmark_method" == nova3r ]]; then benchmark_options+=(--nova3r-num-views 1); fi

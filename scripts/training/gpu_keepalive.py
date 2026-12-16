@@ -5,6 +5,10 @@ import argparse
 import math
 import signal
 import time
+import json
+import os
+import socket
+from pathlib import Path
 
 import torch
 
@@ -16,6 +20,7 @@ def parse_args():
     parser.add_argument("--busy-seconds", type=float, default=1.0)
     parser.add_argument("--idle-seconds", type=float, default=4.0)
     parser.add_argument("--memory-fraction", type=float, default=0.5)
+    parser.add_argument("--ready-file", type=Path, help="Write readiness only after CUDA allocation succeeds")
     args = parser.parse_args()
     if not 0 < args.memory_fraction < 1:
         parser.error("--memory-fraction must be greater than 0 and less than 1")
@@ -50,6 +55,14 @@ def main():
     memory_padding = torch.empty(padding_bytes, device=device, dtype=torch.uint8)
     memory_padding.zero_()
     torch.cuda.synchronize(device)
+    if args.ready_file:
+        ready = dict(pid=os.getpid(), hostname=socket.gethostname(),
+                     start_ticks=Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19],
+                     allocated_bytes=torch.cuda.memory_allocated(device),
+                     total_bytes=total_memory, memory_fraction=args.memory_fraction)
+        temporary = args.ready_file.with_suffix('.tmp')
+        temporary.write_text(json.dumps(ready)+'\n')
+        temporary.replace(args.ready_file)
     print(
         f"GPU keepalive started on {device} "
         f"({args.busy_seconds}s busy / {args.idle_seconds}s idle; "

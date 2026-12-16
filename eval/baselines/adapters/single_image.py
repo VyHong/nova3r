@@ -14,7 +14,7 @@ class SingleImageAdapter:
         self.face_order = face_order
         self.seed = seed
         self.raw_dir = settings.get("raw_dir")
-        self.drop_zero_points = model == "lari" and settings.get("alignment") in ("merged_layers_faces_global_gt_scale_translation", "independent_face_frustum_gt_scale_translation")
+        self.drop_zero_points = model == "lari" and settings.get("alignment") in ("merged_layers_faces_global_gt_scale_translation", "independent_face_frustum_gt_scale_translation", "lari_first_layer_initialized_camera_frustum_chamfer", "lari_first_layer_initialized_camera_erp_chamfer", "lari_first_layer_erp_scale_camera_z_shift")
         self.model_name = model
         self.last_face_pointclouds = {}
         worker = Path(__file__).with_name('single_image_worker.py')

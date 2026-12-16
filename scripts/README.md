@@ -2,25 +2,15 @@
 
 This directory contains executable project workflows:
 
-- `data/`: dataset download, preparation, and maintenance utilities.
-- `eval/`: evaluation launchers.
-- `inference/`: the Nova3R demo and standalone prediction programs.
-- `preprocessing/`: feature, latent, and geometry preparation programs.
-- `training/`: helpers launched by training workflows.
-- `visualization/`: interactive inspection and visualization programs.
+- `data/`: dataset download, rendering, cubemap generation, and mask preparation utilities.
+- `eval/`: baseline evaluation launchers (`benchmark_single_image.sh`, `benchmark_erp.sh`, `eval_scrream_n{1,2}_stage2.sh`, `run_gt_bounds_suite.py`).
+- `inference/`: the NOVA3R demo (`demo_nova3r.py`, `demo_nova3r_ae.py`) and standalone panorama inference (`predict_panorama.py`).
+- `panorama_alignment/`: interactive panorama-to-mesh alignment and vertex coloring.
+- `preprocessing/`: image feature (`features/`), ShapeVAE latent (`latents/`), and UDF/surface (`mesh2sdf/`) preparation programs.
+- `room_editor/`: standalone GUI for curating ScanNet++ test rooms.
+- `setup/`: offline baseline dependency bundling and installation.
+- `training/`: training launcher helpers (`run_cubemap_518_ablation.sh`, `gpu_keepalive.py`, `train_bounds_head.py`).
+- `visualization/`: viewpoint picker (`pick_mesh_view.py`), Blender Cycles renderer (`render_saved_mesh_view.py`), cutaway helper (`mesh_cutaway.py`), and mesh coloring (`color_panorama_prediction.py`).
 
-The root-level shell launchers remain at their existing paths for compatibility:
-`setup.sh`, `podman.sh`, `train.sh`, `train_ddp.sh`, `test.sh`,
-`bulk_mount_mount_zip.sh`, and `mount_datasets.sh`.
-
-Reusable Python modules stay under `nova3r/` or `training/`; only standalone
-command-line programs belong here.
-
-## Layout
-
-- `data/3dfront/`: 3D-FRONT panorama and anonymization rendering.
-- `data/cubemap/`: cubemap generation and conversion.
-- `data/sage10k/`: SAGE-10K maintenance and rendering.
-- `preprocessing/features/`: image-feature extraction.
-- `preprocessing/latents/`: ShapeVAE latent encoding and decoding.
-- `preprocessing/mesh2sdf/`: surface, UDF, and watertight-mesh preparation.
+Root-level shell launchers: `setup.sh`, `podman.sh`, `train.sh`, `bulk_mount_mount_zip.sh`, and `mount_datasets.sh`.
+Reusable Python modules live under `nova3r/` or `training/`.

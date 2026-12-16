@@ -239,10 +239,11 @@ class GenReconAdapter:
         self.scannet_chunk_source = scannet_chunk_source
         self.last_prediction_mesh: tuple[np.ndarray, np.ndarray] | None = None
 
+        # predict() requests geometry_only=True, so texture weights and its
+        # decoder are unused and need not be loaded.
         stage_models = {
             "sparse_structure_flow_model": str(ss_ckpt.resolve()),
             "shape_slat_flow_model_512": str(shape_ckpt.resolve()),
-            "tex_slat_flow_model_512": str(tex_ckpt.resolve()),
         }
         self.pipeline = pipeline_module.FullSceneImagesTo3DPipeline.from_finetuned(
             stage_models=stage_models,

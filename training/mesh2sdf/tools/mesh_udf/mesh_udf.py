@@ -1,4 +1,3 @@
-import argparse
 import gc
 import time
 import contextlib
@@ -7,19 +6,8 @@ import numpy as np
 from scipy.sparse import coo_matrix
 import trimesh
 from torch.nn import functional as F
-import sys
-import os
-import tqdm
 from collections import defaultdict
 
-from pytorch3d.structures import Meshes
-from pytorch3d.loss import chamfer_distance
-from pytorch3d.ops import sample_points_from_meshes
-
-import training.mesh2sdf.tools.mesh_udf.workspace as ws
-
-import sys
-sys.path.append('custom_mc')
 from training.mesh2sdf.tools.mesh_udf.custom_mc._marching_cubes_lewiner import udf_mc_lewiner
 
 
@@ -104,6 +92,20 @@ def _reference_distance_scale(resolution, reference_resolution):
     if not np.isfinite(reference_resolution) or reference_resolution < 2 or int(reference_resolution) != reference_resolution:
         raise ValueError('MeshUDF reference resolution must be an integer >= 2')
     return min(1.0, (reference_resolution - 1) / (max(resolution) - 1))
+
+
+def _mc_distance_scale(mc_last_axis_size, spacing, reference_distance_scale=1.0):
+    """Scale UDF distances so udf_mc_lewiner's last-axis cutoff matches physical spacing.
+
+    ``udf_mc_lewiner`` computes ``voxel_size = 2.0 / (im.shape[2] - 1)`` from the
+    input array's last axis. On anisotropic grids where the last axis is shorter
+    than ``max(resolution)`` (or on sub-tiles / sparse bricks), rescaling input
+    distances aligns the native cutoff with ``max(spacing) / reference_distance_scale``
+    without changing linear edge interpolation ratios.
+    """
+    native_voxel_size = 2.0 / float(mc_last_axis_size - 1)
+    target_voxel_size = float(np.max(spacing)) / float(reference_distance_scale)
+    return native_voxel_size / target_voxel_size
 
 
 def _adaptive_query_batches(count, batch_size, query, device, label):
@@ -471,13 +473,9 @@ def get_mesh_udf_fast(decoder, latent_vec, samples=None, indices=None, N_MC=128,
                         continue
                     try:
                         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+                            tile_scale = _mc_distance_scale(ez - sz + 1, spacing, distance_scale)
                             tile_v, tile_f, _, _ = udf_mc_lewiner(
-                                # The native kernel assumes a [-1, 1] grid and derives
-                                # cutoffs from its last axis length. Rescale UDF values
-                                # so tile cutoffs match the full grid; interpolation
-                                # ratios and gradient directions are unchanged.
-                                df_numpy[sx : ex + 1, sy : ey + 1, sz : ez + 1]
-                                * (((resolution[2] - 1) / (ez - sz)) * distance_scale),
+                                df_numpy[sx : ex + 1, sy : ey + 1, sz : ez + 1] * tile_scale,
                                 tile_normals,
                                 spacing=spacing,
                             )
@@ -494,7 +492,8 @@ def get_mesh_udf_fast(decoder, latent_vec, samples=None, indices=None, N_MC=128,
         verts = np.concatenate(tile_vertices)
         faces = np.concatenate(tile_faces)
     else:
-        mc_values = df_numpy if distance_scale == 1.0 else df_numpy * distance_scale
+        mc_scale = _mc_distance_scale(resolution[2], spacing, distance_scale)
+        mc_values = df_numpy if mc_scale == 1.0 else df_numpy * mc_scale
         verts, faces, _, _ = udf_mc_lewiner(mc_values, normals_numpy, spacing=spacing)
         verts = verts + grid_min
     print(f"MeshUDF: marching cubes ready in {time.perf_counter() - stage_start:.1f}s", flush=True)
@@ -803,8 +802,12 @@ def get_mesh_udf_bricked(
             # The bundled Cython kernel prints one diagnostic per ambiguous
             # zero-gradient case; suppress it for brick-wise extraction.
             with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+                brick_scale = _mc_distance_scale(shape[2], spacing, 1.0)
+                brick_values = values.reshape(shape).numpy()
+                if brick_scale != 1.0:
+                    brick_values = brick_values * brick_scale
                 verts, faces, _, _ = udf_mc_lewiner(
-                    values.reshape(shape).numpy(), normals.reshape(*shape, 3).numpy(), spacing=spacing
+                    brick_values, normals.reshape(*shape, 3).numpy(), spacing=spacing
                 )
         except RuntimeError as exc:
             if "No surface found" in str(exc):
@@ -846,166 +849,3 @@ def get_mesh_udf_bricked(
         torch.as_tensor(mesh.faces, dtype=torch.long, device=decoder_device),
         mesh,
     )
-
-
-def optimize(decoder, iterations, latent_start, mesh_target, lr=5e-3, fourier=False,
-            MC=128, border_gradients=False, smooth_borders=False, out_dir=''):
-    ### Create init latent code and its optimizer
-    latent = latent_start.unsqueeze(0).detach().clone().cuda()
-    latent.requires_grad = True
-    optimizer = torch.optim.Adam([latent], lr=lr)
-
-    # Turn trimesh mesh into pytorch3D
-    target_mesh_torch = Meshes(torch.tensor(mesh_target.vertices).float().unsqueeze(0).cuda(),
-                                torch.tensor(mesh_target.faces).long().unsqueeze(0).cuda())
-    
-    samples, indices = None, None
-    for e in tqdm.tqdm(range(iterations+1)):
-        decoder.eval()
-        # samples and indices store the values and locations of the field for a lazy
-        # re-evaluation strategy during the optimization. For stability, it is reset for the first
-        # 20 steps and every 25 steps
-        if e%25 == 0 or e < 20:
-            samples, indices = None, None
-        
-        # Forward pass: get current mesh
-        optimizer.zero_grad()
-        pred_v, pred_f, pred_mesh, samples, indices = get_mesh_udf_fast(decoder, latent, samples, indices,
-                                                                        eps=0.01, N_MC=MC, gradient=True, fourier=fourier,
-                                                                        border_gradients=border_gradients, smooth_borders=smooth_borders)
-        optimizer.zero_grad() # because we computed analytical normals in get_mesh_udf_fast(), we need to zero-out gradients now
-        
-        # Sample points on its surface
-        pred_mesh_torch = Meshes(pred_v.unsqueeze(0), pred_f.unsqueeze(0))
-        pred_mesh_pts = sample_points_from_meshes(pred_mesh_torch, num_samples=10000)
-        
-        # Chamfer loss wrt. target data points
-        target_mesh_pts = sample_points_from_meshes(target_mesh_torch, num_samples=10000)
-        loss, _ = chamfer_distance(target_mesh_pts, pred_mesh_pts)
-        # print((loss * 10000).item())
-
-        # Backwards pass + update
-        loss.backward()
-        optimizer.step()
-
-        # Save pred mesh
-        if (e < 100 and e % 5 == 0) or e % 50 == 0:
-            _ = pred_mesh.export(os.path.join(out_dir, f'A_{e:04d}.ply'))
-    
-    return latent, pred_mesh
-
-
-def main_function(experiment_directory, continue_from, out_dir, MC, iterations,
-                    shape_a, shape_b, border_gradients, smooth_borders):
-    specs = ws.load_experiment_specifications(experiment_directory)
-    arch = __import__("lib.models." + specs["NetworkDecoder"], fromlist=["Decoder"])
-    latent_size = specs["CodeLength"]
-
-    #########################################
-    ## UDF decoder
-    #########################################
-    decoder = arch.Decoder(latent_size, **specs["NetworkSpecs"]).cuda()
-    decoder = torch.nn.DataParallel(decoder)
-
-    #########################################
-    ## Reload model weights + latents vectors
-    #########################################
-    print('Using weights and codes from epoch "{}"'.format(continue_from))
-    lat_vecs = ws.load_latent_vectors(experiment_directory, continue_from + ".pth")
-    _ = ws.load_model_parameters_decoder(experiment_directory, continue_from, decoder)
-    decoder.eval()
-
-    print("Number of decoder parameters: {}".format(
-            sum(p.data.nelement() for p in decoder.parameters())))
-    print("Number of shape code parameters: {} (# codes {}, code dim {})".format(
-            lat_vecs.shape[0] * lat_vecs.shape[1], lat_vecs.shape[0], lat_vecs.shape[1]))
-
-    #########################################
-    ## Reconstruct and optimize
-    #########################################
-    
-    ## Reconstruct source (=A) and target (=B) meshes
-    # Source
-    latent_start = lat_vecs[shape_a].detach()
-    _, _, mesh_start = get_mesh_udf_fast(decoder, latent_start.unsqueeze(0), N_MC=MC, gradient=False,
-                                        smooth_borders=smooth_borders, fourier=specs["NetworkSpecs"]["fourier"])
-    _ = mesh_start.export(os.path.join(out_dir, 'A.ply'))
-    # Target
-    latent_target = lat_vecs[shape_b].detach()
-    _, _, mesh_target = get_mesh_udf_fast(decoder, latent_target.unsqueeze(0), N_MC=MC, gradient=False,
-                                        smooth_borders=smooth_borders, fourier=specs["NetworkSpecs"]["fourier"])
-    _ = mesh_target.export(os.path.join(out_dir, 'B.ply'))
-
-    ## Launch optimization from A to B with CHD loss
-    optim_code, optim_mesh = optimize(
-                    decoder,
-                    iterations,
-                    latent_start,
-                    mesh_target,
-                    lr=5e-3,
-                    fourier=specs["NetworkSpecs"]["fourier"],
-                    MC=MC,
-                    border_gradients=border_gradients,
-                    smooth_borders=smooth_borders,
-                    out_dir=out_dir
-                )
-                
-    # Save optimized code and corresponding mesh
-    _ = optim_mesh.export(os.path.join(out_dir, 'A_optimized.ply'))
-    torch.save(optim_code.unsqueeze(0), os.path.join(out_dir, 'A_optimized.pth'))
-
-
-if __name__ == "__main__":
-    arg_parser = argparse.ArgumentParser(description="Reconstruct training shapes with a trained DeepSDF autodecoder (+latents)")
-    arg_parser.add_argument(
-        "--experiment", "-e", dest="experiment_directory", required=True,
-        help="The experiment directory. This directory should include "
-        + "experiment specifications in 'specs.json', and logging will be "
-        + "done in this directory as well.",
-    )
-    arg_parser.add_argument(
-        "--continue", "-c", dest="continue_from", default="latest",
-        help="A snapshot to continue from. This can be 'latest' to continue"
-        + "from the latest running snapshot, or an integer corresponding to "
-        + "an epochal snapshot.",
-    )
-    arg_parser.add_argument(
-        "--MC", type=int, default=256,
-        help="What is marching cubes resolution?",
-    )
-    arg_parser.add_argument(
-        "--A", type=int, default=0,
-        help="Starting shape id?",
-    )
-    arg_parser.add_argument(
-        "--B", type=int, default=2,
-        help="Target shape id?",
-    )
-    arg_parser.add_argument(
-        "--no_border_gradients", dest="no_border_gradients", action="store_true",
-        help="Do we skip the special case for gradients on the borders (to allow surface extension/shrinking?)",
-    )
-    arg_parser.add_argument(
-        "--no_smooth_borders", dest="no_smooth_borders", action="store_true",
-        help="Do we skip the border smoothing step?",
-    )
-    arg_parser.add_argument(
-        "--iters", type=int, default=800,
-        help="Optimization steps",
-    )
-
-    args = arg_parser.parse_args()
-
-    out_dir = os.path.join(args.experiment_directory, f'optim_{args.A}_to_{args.B}')
-    if not os.path.exists(out_dir):
-        os.makedirs(out_dir)
-
-    print('======================================')
-    print(f'Meshing the UDF directly')
-    print(f'And optimizing CHD loss from shape {args.A} to shape {args.B}')
-    print(f'MC resolution: {args.MC}')
-    print(f'Results will be stored in: {out_dir}')
-    print('======================================')
-
-    main_function(  args.experiment_directory, args.continue_from, out_dir,  args.MC, args.iters,
-                    args.A, args.B, not(args.no_border_gradients), not(args.no_smooth_borders))

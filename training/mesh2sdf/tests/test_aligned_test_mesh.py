@@ -38,17 +38,25 @@ class AlignedTestMeshTests(unittest.TestCase):
                     return pred * scale + shift, dict(
                         alignment_scale=scale, alignment_shift=shift.tolist())
 
+                methods = {
+                    n.name: n for n in cls.body
+                    if isinstance(n, ast.FunctionDef)
+                    and n.name in ("test_step", "_evaluate_mesh_geometry")
+                }
                 namespace = dict(torch=torch, np=np, Path=Path, json=json,
                                  traceback=traceback, sample_mesh_surface=sample_surface,
                                  sample_points=lambda points, count, seed: points,
                                  evaluate_point_clouds=evaluate)
-                exec(compile(ast.Module(body=[method], type_ignores=[]),
+                exec(compile(ast.Module(body=list(methods.values()), type_ignores=[]),
                              '<test-step>', 'exec'), namespace)
                 instance = SimpleNamespace(
                     normalize_surface_and_geo_points=lambda batch, **kw: batch,
+                    _populate_on_the_fly_image_features=lambda batch: batch,
                     validation_options=SimpleNamespace(normalization='none'),
-                    model=SimpleNamespace(lightning_forward=lambda *a, **kw:
-                                          (None, None, torch.zeros(1, 1, 1))),
+                    model=SimpleNamespace(
+                        parameters=lambda: iter([torch.zeros(1)]),
+                        lightning_forward=lambda *a, **kw: (None, None, torch.zeros(1, 1, 1)),
+                    ),
                     device=torch.device('cpu'), cfg={}, val_criterion=None,
                     _latent_decoder=lambda: SimpleNamespace(rgb_decoder=None),
                     _decode_latents_for_geometry=lambda latents, decoder: latents,
@@ -62,6 +70,9 @@ class AlignedTestMeshTests(unittest.TestCase):
                     evaluation_options=SimpleNamespace(points=8, fscore_thresholds=[.1],
                                                        alignment_iterations=1, alignment_lr=.01),
                     test_results=[], print=print)
+                instance._evaluate_mesh_geometry = (
+                    lambda *a, **kw: namespace['_evaluate_mesh_geometry'](instance, *a, **kw)
+                )
                 records = namespace['test_step'](
                     instance, {'surface': torch.zeros(1, 8, 3)}, 0)
                 self.assertEqual(records[0]['status'], 'ok')

@@ -34,14 +34,24 @@ podman import ~/projects/demo/nova3r.tar nova3r
 # Load image
 # podman image exists example || podman load -i ~/example.tar
 
+# Persist VS Code server, extensions, and tool logins across Slurm jobs
+PERSIST_ROOT="/mnt/home/${USER}/.podman_root"
+mkdir -p \
+    "${PERSIST_ROOT}/.vscode-server" \
+    "${PERSIST_ROOT}/.gemini" \
+    "${PERSIST_ROOT}/.copilot" \
+    "${PERSIST_ROOT}/.config"
+
 # Start container
 echo "Starting container..."
 podman run -v /mnt:/mnt:rw \
     -v /usr/bin/start-ssh-server:/usr/bin/start-ssh-server:ro \
     -v /etc/ssh/node_rsa_key:/etc/ssh/node_rsa_key \
     -v ~/.ssh/authorized_keys:/root/.ssh/authorized_keys \
-    -v /mnt/home/vyhong/.vscode-server-extensions:/root/.vscode-server-insiders/extensions \
-    -v /mnt/home/vyhong/.vscode-server-extensions:/root/.vscode-server/extensions-cache \
+    -v "${PERSIST_ROOT}/.vscode-server:/root/.vscode-server:rw" \
+    -v "${PERSIST_ROOT}/.gemini:/root/.gemini:rw" \
+    -v "${PERSIST_ROOT}/.copilot:/root/.copilot:rw" \
+    -v "${PERSIST_ROOT}/.config:/root/.config:rw" \
     -w /mnt/home/${USER}/projects/nova3r \
     --cap-add=SYS_ADMIN \
     --cap-add=SYS_PTRACE \
@@ -56,23 +66,13 @@ podman run -v /mnt:/mnt:rw \
     --name=nova3r2 \
     --shm-size=1024gb \
     -e CUDA_VISIBLE_DEVICES \
-    -e GPU_KEEPALIVE_MEMORY_FRACTION="${GPU_KEEPALIVE_MEMORY_FRACTION:-0.5}" \
     -e PYTHONPATH="\$PYTHONPATH:/absolute/path/to/nova3r" \
     --device=/dev/fuse \
     -d \
     nova3r \
-    bash -c '
-        /opt/conda/envs/nova3r/bin/python -u scripts/training/gpu_keepalive.py \
-            --memory-fraction "$GPU_KEEPALIVE_MEMORY_FRACTION" &
-        keepalive_pid=$!
-        trap '\''kill "$keepalive_pid" 2>/dev/null; wait "$keepalive_pid" 2>/dev/null'\'' EXIT
-        trap '\''exit 0'\'' INT TERM
-        apt update && apt install -y openssh-server && mkdir -p /var/run/sshd && start-ssh-server "$PORT" || exit 1
-        sleep infinity &
-        wait $!
-    '
+    bash -c 'apt update && apt install -y openssh-server && mkdir -p /var/run/sshd && start-ssh-server $PORT && sleep infinity'
 
-sleep 1m
+sleep 2m
 
 podman logs nova3r2
 

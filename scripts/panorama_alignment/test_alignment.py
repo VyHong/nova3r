@@ -66,6 +66,21 @@ class AlignmentTests(unittest.TestCase):
             editor.fit_camera()
             np.testing.assert_allclose(editor.values, [.1, .2, -.1, 2, 5, -3], atol=1e-4)
             self.assertTrue((args.output/'panorama_pose.json').exists())
+            from matplotlib.backend_bases import MouseEvent
+            editor.fig.canvas.draw()
+            artist, index = editor.landmark_pair_artists[0]
+            x, y = artist.axes.transData.transform(artist.get_position())
+            editor.mouse_down(MouseEvent('button_press_event', editor.fig.canvas, x, y, button=1))
+            self.assertEqual(editor.selected_pair, index)
+            self.assertIsNone(editor.drag)
+            removed = editor.landmarks[index]
+            editor.key_press(SimpleNamespace(key='delete'))
+            self.assertEqual(len(editor.landmarks), 11)
+            self.assertNotIn(removed, editor.landmarks)
+            self.assertIsNone(editor.selected_pair)
+            self.assertIsNone(editor.fit_errors)
+            editor.delete_selected_pair()  # No selection must not remove anything.
+            self.assertEqual(len(editor.landmarks), 11)
             args.landmarks = args.output/'landmarks.json'
             restored = alignment.Editor(args)
             self.assertEqual(restored.landmarks, editor.landmarks)

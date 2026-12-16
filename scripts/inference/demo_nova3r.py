@@ -18,38 +18,10 @@ import time
 
 import PIL.Image
 import torchvision.transforms as transforms
-from omegaconf import OmegaConf
 from dust3r.utils.image import load_images
 from dust3r.image_pairs import make_pairs
-from nova3r.models.nova3r_img_cond import Nova3rImgCond
-from nova3r.models.nova3r_pts_cond import Nova3rPtsCond  # noqa: F401 — needed by load_model's eval()
-from nova3r.heads.hunyuan_model.autoencoders.model import ShapeVAE  # noqa: F401 — needed by load_model's eval()
-from nova3r.heads.pts3d_decoder.latent_flowm_decoder import DiT  # noqa: F401 — needed by load_model's eval()
-from nova3r.models.hy3dshape.models.denoisers.hunyuandit import HunYuanDiTPlain  # noqa: F401 — needed by load_model's eval()
 from nova3r.inference import inference_nova3r
-from training.utils.checkpoint_utils import extract_model_state_dict
-
-
-def _drop_mismatched_pos_embeds(model, state_dict):
-    """Leave fixed positional embeddings initialized when token counts differ."""
-    model_state = model.state_dict()
-    filtered_state = dict(state_dict)
-    for key, checkpoint_value in state_dict.items():
-        model_value = model_state.get(key)
-        if (
-            key.endswith("pos_embed")
-            and model_value is not None
-            and checkpoint_value.ndim >= 2
-            and model_value.ndim >= 2
-            and checkpoint_value.shape[1] != model_value.shape[1]
-        ):
-            print(
-                f"Skipping {key}: checkpoint has "
-                f"{checkpoint_value.shape[1]} positions, model expects "
-                f"{model_value.shape[1]}."
-            )
-            del filtered_state[key]
-    return filtered_state
+from nova3r.models.loader import _drop_mismatched_pos_embeds, load_model
 
 
 def parse_args():
@@ -61,104 +33,7 @@ def parse_args():
     parser.add_argument("--resolution", type=int, nargs="+", default=[518, 392], help="Resolution as W H (default: 518 392)")
     parser.add_argument("--device", default="cuda", help="Device (default: cuda)")
     parser.add_argument("--aggregator_ckpt", default="./checkpoints/scene_n2/model.safetensors", help="Aggregator type (default: DepthAnything3Net)")
-    args = parser.parse_args()
-
-    # if len(args.images) > 2:
-    #     parser.error("At most 2 images are supported")
-
-    return args
-
-
-def load_model(
-    ckpt_path=None,
-    device="cuda",
-    config_path=None,
-    dtype=torch.bfloat16,
-    **kw,
-):
-    """Load a model from an explicit config and its configured checkpoint.
-
-    When ``stage="test"``, ``experiment.resume_checkpoint`` is loaded as-is and
-    component checkpoint substitutions are disabled by the model loader.
-    ``ckpt_path`` remains an optional override. For backward compatibility, when
-    ``config_path`` is omitted the config is discovered next to ``ckpt_path``.
-
-    ``dtype`` defaults to BF16 for inference. Training entry points must request
-    FP32 parameters so Lightning's mixed-precision plugin can retain FP32 master
-    weights and optimizer state while autocasting supported operations.
-    """
-    if config_path is None:
-        if ckpt_path is None:
-            raise ValueError("Either config_path or ckpt_path must be provided")
-        config_path = os.path.join(os.path.dirname(ckpt_path), ".hydra", "config.yaml")
-    if not os.path.isfile(config_path):
-        raise FileNotFoundError(f"Model config not found: {config_path}")
-
-    root_cfg = OmegaConf.load(config_path)
-    OmegaConf.resolve(root_cfg)
-    if "experiment" in root_cfg:
-        cfg = root_cfg.experiment
-    elif "cfg" in root_cfg:
-        # Lightning's hparams.yaml stores the resolved experiment config under
-        # ``cfg`` and is useful for reproducing a trained run directly.
-        cfg = root_cfg.cfg
-    else:
-        raise ValueError(f"No experiment or cfg section in {config_path}")
-    if "data" in root_cfg:
-        cfg.data = root_cfg.data
-
-    stage = kw.get("stage")
-    # A scratch-training config may disable its initialization checkpoint, but
-    # test mode must still load experiment.resume_checkpoint unless explicitly
-    # overridden by the caller.
-    default_load_weights = True if stage == "test" else cfg.get("load_weights", True)
-    load_weights = bool(kw.pop("load_weights", default_load_weights))
-    checkpoint_key = "resume_checkpoint" if stage == "test" else "checkpoint"
-    ckpt_path = ckpt_path or cfg.get(checkpoint_key)
-    if load_weights and not ckpt_path:
-        raise ValueError(f"No experiment.{checkpoint_key} configured in {config_path}")
-    if load_weights and not os.path.isfile(ckpt_path):
-        raise FileNotFoundError(f"Model checkpoint not found: {ckpt_path}")
-
-    if stage == "test":
-        # A trained checkpoint contains the complete model. Loading component
-        # checkpoints as well would silently replace its fine-tuned weights.
-        kw.pop("aggregator_ckpt", None)
-        kw.pop("vae_ckpt", None)
-        kw.pop("dit_ckpt", None)
-        kw["strict"] = True
-    else:
-        for key in ("aggregator_ckpt", "vae_ckpt", "dit_ckpt"):
-            if kw.get(key) is None and cfg.get(key):
-                kw[key] = cfg.get(key)
-
-    low_cpu_mem_usage = bool(kw.pop("low_cpu_mem_usage", False))
-    model_config = cfg.model
-    previous_dtype = torch.get_default_dtype()
-    try:
-        if low_cpu_mem_usage:
-            torch.set_default_dtype(dtype)
-        model = eval(model_config["name"])(**model_config["params"])
-    finally:
-        torch.set_default_dtype(previous_dtype)
-
-    if not load_weights:
-        model.to(device=device, dtype=dtype)
-        return model, cfg
-
-    # Avoid holding both the initialized model and checkpoint tensors on GPU.
-    # Apply the state exactly once on CPU, then move the completed model.
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False,
-                      mmap=low_cpu_mem_usage)
-
-    state_dict = extract_model_state_dict(ckpt)
-
-    state_dict = _drop_mismatched_pos_embeds(model, state_dict)
-    model.load_state_dict(state_dict, **kw)
-
-    del ckpt
-    model.to(device=device, dtype=dtype)
-    return model, cfg
+    return parser.parse_args()
 
 
 def save_pointcloud(pts3d, output_dir):

@@ -25,18 +25,31 @@ mount_specs=(
   "$SHARED_DATA_ROOT/scannetpp/dinov2_latents.zip|$MOUNT_ROOT/scannetpp|"
   "$SHARED_DATA_ROOT/scannetpp/fix_vis_latents.zip|$MOUNT_ROOT/scannetpp|"
   "$SHARED_DATA_ROOT/scannetpp/fix_gt_latents.zip|$MOUNT_ROOT/scannetpp|"
-  "$SHARED_DATA_ROOT/sage-10k/udf.zip|$MOUNT_ROOT/sage-10k|"
+  "$SHARED_DATA_ROOT/sage-10k/udf_color.zip|$MOUNT_ROOT/sage-10k|"
   "$SHARED_DATA_ROOT/sage-10k/cubemap_data.zip|$MOUNT_ROOT/sage-10k|-o notrim"
   "$SHARED_DATA_ROOT/sage-10k/dinov2_latents.zip|$MOUNT_ROOT/sage-10k|"
   "$SHARED_DATA_ROOT/sage-10k/fix_vis_latents.zip|$MOUNT_ROOT/sage-10k|"
   "$SHARED_DATA_ROOT/sage-10k/fix_gt_latents.zip|$MOUNT_ROOT/sage-10k|"
+  "$SHARED_DATA_ROOT/3dfront/udf_color.zip|$MOUNT_ROOT/3dfront|"
 )
+
+optional_mount_specs=(
+  "$SHARED_DATA_ROOT/scannetpp/cubemap_dinov2_latents_90.zip|$MOUNT_ROOT/scannetpp|"
+  "$SHARED_DATA_ROOT/sage-10k/cubemap_dinov2_latents_90.zip|$MOUNT_ROOT/sage-10k|"
+  "$SHARED_DATA_ROOT/3dfront/cubemap_dinov2_latents_90.zip|$MOUNT_ROOT/3dfront|"
+)
+for spec in "${optional_mount_specs[@]}"; do
+  IFS='|' read -r source _ _ <<< "$spec"
+  if [[ -f "$source" ]]; then
+    mount_specs+=("$spec")
+  fi
+done
 
 FRONT_ROOT="$MOUNT_ROOT/3dfront"
 UNIONFS_BIN=${UNIONFS_BIN:-$(command -v unionfs || true)}
 UNIONFS_BIN=${UNIONFS_BIN:-$SCRIPT_DIR/.deps/unionfs/usr/bin/unionfs}
-BASES=(panorama_scenes better_udf better_gt_latents better_dinov2_latents better_vis_latents)
-ADDITIONS=(add_panorama_scenes add_udf add_gt_latents add_dinov2_latents add_vis_latents)
+BASES=(panorama_scenes better_gt_latents better_dinov2_latents better_vis_latents)
+ADDITIONS=(add_panorama_scenes add_gt_latents add_dinov2_latents add_vis_latents)
 
 for tool in mount-zip mountpoint findmnt fusermount; do
   command -v "$tool" >/dev/null || { echo "Required command not found: $tool" >&2; exit 1; }
@@ -136,7 +149,7 @@ for spec in "${mount_specs[@]}"; do
   labels+=("$source")
 done
 
-# Run the five merged 3D-FRONT pairs alongside the other dataset mounts.
+# Run the four merged 3D-FRONT pairs alongside the other dataset mounts.
 mount_3dfront_merged &
 pids+=("$!")
 labels+=("merged 3D-FRONT datasets")

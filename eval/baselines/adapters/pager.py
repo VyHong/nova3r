@@ -102,7 +102,7 @@ class PaGeRAdapter:
         valid &= load_scannetpp_valid_mask(sample, path, width, height)
         return pager_points_to_world(points[valid], _panorama_pose(sample))
 
-    def predict_pointmap(self, path: Path) -> tuple[np.ndarray, np.ndarray]:
+    def predict_pointmap(self, path: Path, *, with_normals=False):
         """Return native PaGeR XYZ and validity in ERP pixel order."""
         with Image.open(path) as opened:
             image = opened.convert("RGB")
@@ -124,6 +124,10 @@ class PaGeRAdapter:
 
         scale_head = f"scale_{self.scene_mode}"
         keep = {"depth", "sky", scale_head, "scale"}
+        if with_normals:
+            if "normals" not in self.pager.modalities:
+                raise ValueError(f"PaGeR checkpoint has no normals head: {self.pager.modalities}")
+            keep.add("normals")
         skip = set(self.pager.modalities) - keep
         with torch.inference_mode():
             prediction = self.pager(cube, dtype=self.dtype, skip_heads=skip)
@@ -136,6 +140,12 @@ class PaGeRAdapter:
             )
             depth = depth.float().cpu().squeeze()
             points = self.erp_to_pointcloud(depth).permute(1, 2, 0).cpu().numpy()
+            normals = None
+            if with_normals:
+                normals = self.pager.process_normals_output(
+                    prediction["normals"][0], (height, width),
+                    sky_mask=sky[0] if sky is not None else None,
+                ).float().cpu().permute(1, 2, 0).numpy()
 
         valid = np.isfinite(depth.numpy()) & (depth.numpy() > 0)
         valid &= self.compute_edge_mask(depth.numpy())
@@ -148,6 +158,9 @@ class PaGeRAdapter:
                 width,
             )
             valid &= sky_erp < self.sky_threshold
+        if with_normals:
+            valid &= np.isfinite(normals).all(axis=-1) & (np.linalg.norm(normals, axis=-1) > 1e-6)
+            return points, valid, normals
         return points, valid
 
 

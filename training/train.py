@@ -1,6 +1,5 @@
 import os
 import sys
-from datetime import timedelta
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Keep the repository ahead of site-packages even when PROJECT_ROOT was
@@ -12,24 +11,19 @@ except ValueError:
     pass
 sys.path.insert(0, PROJECT_ROOT)
 
-from training.utils.distributed_env import configure, validate
-from training.utils.eval_freq import resolve_eval_freq
-from training.utils.checkpoint_callbacks import LatestCheckpoint
+from training.utils.distributed_env import configure
 
 configure()
 
-from scripts.inference.demo_nova3r import load_model
-from lightning_data import Nova3RDataModule
-from training.mesh2sdf.lightning_module import Mesh2SDFLightningModule
-from training.nova3r.lightning_module import Nova3RLightningModule
-import torch.nn as nn
-import torch
 import argparse
-from pytorch_lightning.loggers import TensorBoardLogger
-from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor
-from pytorch_lightning.profilers import SimpleProfiler
-from pytorch_lightning.strategies import DDPStrategy
 import pytorch_lightning as pl
+from pytorch_lightning.profilers import SimpleProfiler
+import torch
+import torch.nn as nn
+
+from lightning_data import Nova3RDataModule
+from nova3r.models.loader import load_model
+from training.utils.trainer_setup import build_lightning_module, build_training_trainer
 
 
 class BenchmarkProfiler(SimpleProfiler):
@@ -157,58 +151,16 @@ def main():
 
     print_parameter_tree(model)
 
-    data_cfg = cfg.data
-    datamodule = Nova3RDataModule(
-        data_cfg,
-    )
-    module = eval(cfg.lightning_module)(cfg, model)
-
-    os.makedirs(cfg.output_dir, exist_ok=True)
-    logger = TensorBoardLogger(save_dir=cfg.output_dir, name="nova3r_training")
-
-    checkpoint_callback = ModelCheckpoint(
-        dirpath=os.path.join(cfg.output_dir, "checkpoints"),
-        filename="{epoch:02d}-{val_loss:.4f}",
-        save_top_k=1,
-        save_weights_only=True,
-        monitor="val_loss_epoch",
-        mode="min",
-    )
-    last_checkpoint = LatestCheckpoint(
-        dirpath=os.path.join(cfg.output_dir, "checkpoints"),
-    )
-    lr_monitor = LearningRateMonitor(logging_interval="step")
-    callbacks = [checkpoint_callback, last_checkpoint, lr_monitor]
-    if args.benchmark:
-        callbacks.append(BenchmarkReporter(every_n_steps=10))
-
-    devices = args.devices if args.devices is not None else int(cfg.gpus)
-    validate(torch, devices, args.device)
-    check_val_every_n_epoch, val_check_interval = resolve_eval_freq(cfg.eval_freq)
-    trainer = pl.Trainer(
-        max_epochs=cfg.epochs,
-        accelerator=args.device,
-        devices=devices,
-        strategy=(
-            DDPStrategy(
-                timeout=timedelta(seconds=args.ddp_timeout_seconds),
-                find_unused_parameters=True,
-            )
-            if devices > 1
-            else "auto"
-        ),
-        logger=logger,
-        callbacks=callbacks,
-        precision=cfg.amp_dtype,
-        gradient_clip_val=getattr(cfg, "grad_clip_norm", None),
-        gradient_clip_algorithm="norm",
-        accumulate_grad_batches=cfg.accum_iter,
+    datamodule = Nova3RDataModule(cfg.data)
+    module = build_lightning_module(cfg, model)
+    extra_callbacks = [BenchmarkReporter(every_n_steps=10)] if args.benchmark else ()
+    trainer = build_training_trainer(
+        cfg,
+        device=args.device,
+        devices=args.devices,
+        ddp_timeout_seconds=args.ddp_timeout_seconds,
+        extra_callbacks=extra_callbacks,
         profiler=BenchmarkProfiler() if args.benchmark else None,
-        log_every_n_steps=1,
-        check_val_every_n_epoch=check_val_every_n_epoch,
-        val_check_interval=val_check_interval,
-        # num_sanity_val_steps=0,
-        enable_progress_bar=False,
     )
 
     trainer.fit(module, datamodule=datamodule)

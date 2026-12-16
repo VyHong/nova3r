@@ -410,7 +410,17 @@ This is distinct from Nova3R/VolFill's frustum Chamfer fit. LaRI records identif
 and fitted scale; old LaRI records are invalidated on resume.
 
 LaRI alignment experiments are selectable with `--lari-alignment`:
-`native` (default) fits first-layer pixel correspondences, `all-chamfer` fits
+`initialized-chamfer` (default) first fits scale and camera-Z shift from
+first-layer pixel correspondences, applies it to every finite, nonzero layer
+point, then refines scale and XYZ translation with Chamfer on deterministic
+subsamples of all layers and GT in the face frustum (at most 100,000 points
+per cloud). The first-layer initialization also uses at most 100,000 matched
+pixel pairs. The resulting transform applies to every valid layer point. Both clouds stay in camera coordinates during
+refinement; aligned faces are transformed to world coordinates and merged.
+The optimizer uses the shared stochastic Chamfer sampling and CLI LR/iteration
+settings. Records include the initialization, refinement, and composed world
+transform under `lari_first_layer_initialized_camera_frustum_chamfer`.
+`native` fits only first-layer pixel correspondences; `all-chamfer` fits
 flattened clouds to all GT inside each face frustum, and `visible-chamfer`
 uses the same flattened-cloud Chamfer optimizer but restricts GT to mesh-visible
 points. The latter two share the CLI alignment LR and iteration settings.
@@ -422,3 +432,43 @@ For example:
 BENCHMARK_SUFFIX=visible_chamfer_lr05 bash scripts/eval/benchmark_single_image.sh \
   lari scannetpp --lari-alignment visible-chamfer --alignment-lr 0.5
 ```
+
+### Local CUDA Chamfer build
+
+`NOVA3R_CHAMFER_CUDA=1` uses the vendored exact KNN CUDA kernels, compiled
+for the active GPU. This supports the TITAN RTX (SM 7.5) even when the installed
+PyTorch3D wheel lacks that architecture. It requires the local CUDA toolkit,
+a C++ compiler, and Ninja. Build artifacts are cached under
+`artifacts/cuda_extensions/chamfer_smXX`; no shared packages are replaced.
+The first call compiles the extension; subsequent processes reuse that build.
+
+This backend supports the evaluation's unpadded float32 XYZ clouds, squared
+Euclidean distances, directional/unreduced distances for F-scores, and the
+same mean/sum reductions. Nearest neighbors are exact; torch gather preserves
+gradients through scale and translation. It takes precedence over
+`NOVA3R_CHAMFER_KDTREE=1`. To use the CPU fallback, set
+`NOVA3R_CHAMFER_CUDA=0 NOVA3R_CHAMFER_KDTREE=1`.
+
+Validate on a CUDA host with:
+`python -m unittest eval.mv_recon.test_chamfer_cuda`.
+
+The LaRI `scripts/eval/resume_lari_initialized.py` launcher selects this local
+CUDA backend. It does not start until explicitly launched. On the current
+minimal host, missing `libgcc-13-dev` and `libc6-dev` libraries were downloaded
+and extracted under `artifacts/cuda_extensions/toolchain`; the loader uses
+these local linker search paths when present. Other hosts with complete build
+toolchains do not need them.
+
+Qualitative render geometry and alignment sampling follow
+[the rendering decisions](../../docs/runbooks/BASELINE_RENDERING.md).
+
+
+For single-ERP LaRI, `initialized-chamfer` now uses spherical ERP first-hit GT
+correspondences to initialize the native XYZ pointmap, excluding the centered
+square padding from all layers. Refinement fits scale/XYZ translation in panorama
+camera coordinates against the complete GT cloud. It retains deterministic
+100,000-point fitting caps and applies the composed transform to all valid layers.
+The record method is `lari_first_layer_initialized_camera_erp_chamfer`; existing
+`global_gt_scale_translation` ERP settings do not pass resume validation.
+Use `BENCHMARK_SUFFIX=initialized_camera_chamfer bash scripts/eval/benchmark_erp.sh lari all`
+to preserve legacy ERP outputs in separate folders.

@@ -6,10 +6,10 @@ python scripts/inference/predict_panorama.py archive/overview.png
 
 Defaults load `exp_output/hunyuandit_panorama/checkpoints/epoch=09-val_loss=1.4962.ckpt`, use 100 Euler steps and CFG 5, and write to `demo/outputs/panorama_epoch09_meshudf768_padding15/`:
 
-- `panorama.png`: RGB input padded with black at the bottom to 2:1, preserving source pixels. Odd widths receive one extra right-hand column for an exact integer 2:1 canvas. The DINO processor then scales the padded canvas to 1036×518.
+- `panorama.png`: RGB input padded with black at the bottom to 2:1, preserving source pixels. Up to three right-hand columns are added so the exact 2:1 canvas has a width divisible by four, as required by PaGeR cubemap conversion. The DINO processor then scales the padded canvas to 1036×518.
 - `pager_geometry.npz`: PaGeR pointmap in the panorama OpenCV frame and its validity mask. Added black canvas pixels are excluded.
 - `latents.pt`: generated scene latents, visible geometry latents and normalized PaGeR surface.
-- `prediction.ply` and `prediction.glb`: reconstructed mesh.
+- `prediction.ply`: reconstructed mesh.
 - `run.json`: arguments, normalization and mesh size.
 
 DINOv2-L and PaGeR (`--pager-checkpoint pager`) use Hugging Face weights (downloaded if absent from the local cache). The ShapeVAE checkpoint comes from `experiment.vae_ckpt` in the config. Models for feature extraction and depth are released before loading the scene generator to reduce GPU memory use.

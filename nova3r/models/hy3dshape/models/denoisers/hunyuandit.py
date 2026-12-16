@@ -22,6 +22,7 @@
 # fine-tuning enabling code and other elements of the foregoing made publicly available
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 
+from functools import lru_cache
 import os
 import yaml
 import math
@@ -77,15 +78,69 @@ def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
 
-def make_equirectangular_plucker_grid(image_size, patch_size):
-    """Create average-pooled camera-local ``(o x d, d)`` panorama rays."""
-    image_height, image_width = (int(value) for value in image_size)
-    patch_size = int(patch_size)
-    if min(image_height, image_width, patch_size) < 1:
-        raise ValueError("Panorama image and patch dimensions must be positive")
-    if image_height % patch_size or image_width % patch_size:
-        raise ValueError(f"Panorama size {(image_height, image_width)} is not divisible by " f"patch size {patch_size}")
+PLUCKER_COORDINATE_FRAMES = ("opencv", "hunyuan")
+PLUCKER_PATCH_POOLING_MODES = ("none", "cubemap", "all")
+CUBEMAP_CLS_PLUCKER_MODES = ("mean", "zero")
 
+# Exact world-to-face rotation matrices matching scripts/data/cubemap/generate.py
+# (OpenCV panorama frame: +X right, +Y down, +Z forward; faces 0..5 = +X, -X, +Y, -Y, +Z, -Z).
+CUBEMAP_FACE_ROTATIONS = (
+    ((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
+    ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)),
+    ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)),
+    ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+    ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)),
+)
+
+
+def _normalize_plucker_coordinate_frame(coordinate_frame: str) -> str:
+    frame = str(coordinate_frame).lower()
+    if frame not in PLUCKER_COORDINATE_FRAMES:
+        raise ValueError(
+            f"plucker_coordinate_frame must be 'opencv' or 'hunyuan', got {coordinate_frame!r}"
+        )
+    return frame
+
+
+def _normalize_plucker_patch_pooling(patch_pooling) -> str:
+    if isinstance(patch_pooling, bool):
+        return "all" if patch_pooling else "none"
+    mode = str(patch_pooling).lower()
+    if mode not in PLUCKER_PATCH_POOLING_MODES:
+        raise ValueError(
+            "plucker_patch_pooling must be 'none', 'cubemap', 'all', or a bool, "
+            f"got {patch_pooling!r}"
+        )
+    return mode
+
+
+def _normalize_cubemap_cls_plucker_mode(cls_mode: str) -> str:
+    mode = str(cls_mode).lower()
+    if mode not in CUBEMAP_CLS_PLUCKER_MODES:
+        raise ValueError(
+            f"cubemap_cls_plucker_mode must be 'mean' or 'zero', got {cls_mode!r}"
+        )
+    return mode
+
+
+def _apply_plucker_coordinate_frame(plucker_rays: torch.Tensor, coordinate_frame: str = "opencv") -> torch.Tensor:
+    frame = _normalize_plucker_coordinate_frame(coordinate_frame)
+    if frame == "hunyuan":
+        # Rotate OpenCV (x, y, z) -> Hunyuan (x, -y, -z) (+Y up, -Z forward).
+        # Applies identically to both moment (o x d) and direction (d) since diag(1, -1, -1) is in SO(3).
+        conversion = plucker_rays.new_tensor([1.0, -1.0, -1.0, 1.0, -1.0, -1.0])
+        return plucker_rays * conversion
+    return plucker_rays
+
+
+@lru_cache(maxsize=32)
+def _make_equirectangular_plucker_grid_cached(
+    image_height: int,
+    image_width: int,
+    patch_size: int,
+    frame: str,
+) -> torch.Tensor:
     u = (torch.arange(image_width, dtype=torch.float32) + 0.5) / image_width
     v = (torch.arange(image_height, dtype=torch.float32) + 0.5) / image_height
     latitude, longitude = torch.meshgrid(
@@ -104,12 +159,128 @@ def make_equirectangular_plucker_grid(image_size, patch_size):
     )
     # All panorama rays share the camera-local origin o=(0,0,0), hence o x d=0.
     pixel_plucker = torch.cat((torch.zeros_like(directions), directions), dim=0)
-    pooled = F.avg_pool2d(
-        pixel_plucker.unsqueeze(0),
-        kernel_size=patch_size,
-        stride=patch_size,
+    if patch_size > 1:
+        pooled = F.avg_pool2d(
+            pixel_plucker.unsqueeze(0),
+            kernel_size=patch_size,
+            stride=patch_size,
+        )
+        rays = pooled.squeeze(0).permute(1, 2, 0).reshape(-1, 6).contiguous()
+    else:
+        rays = pixel_plucker.permute(1, 2, 0).reshape(-1, 6).contiguous()
+    return _apply_plucker_coordinate_frame(rays, frame)
+
+
+def make_equirectangular_plucker_grid(image_size, patch_size, coordinate_frame: str = "opencv"):
+    """Create average-pooled camera-local ``(o x d, d)`` panorama rays."""
+    frame = _normalize_plucker_coordinate_frame(coordinate_frame)
+    image_height, image_width = (int(value) for value in image_size)
+    patch_size = int(patch_size)
+    if min(image_height, image_width, patch_size) < 1:
+        raise ValueError("Panorama image and patch dimensions must be positive")
+    if image_height % patch_size or image_width % patch_size:
+        raise ValueError(f"Panorama size {(image_height, image_width)} is not divisible by " f"patch size {patch_size}")
+    return _make_equirectangular_plucker_grid_cached(image_height, image_width, patch_size, frame).clone()
+
+
+@lru_cache(maxsize=32)
+def _make_cubemap_plucker_grid_cached(
+    face_height: int,
+    face_width: int,
+    patch_size: int,
+    faces: tuple[int, ...],
+    fov: float,
+    includes_cls: bool,
+    frame: str,
+    cls_mode: str,
+) -> torch.Tensor:
+    half_tan = math.tan(math.radians(fov) * 0.5)
+    u = (torch.arange(face_width, dtype=torch.float32) + 0.5) / face_width
+    v = (torch.arange(face_height, dtype=torch.float32) + 0.5) / face_height
+    vv, uu = torch.meshgrid(v, u, indexing="ij")
+    rays_cam = torch.stack(
+        ((2.0 * uu - 1.0) * half_tan, (2.0 * vv - 1.0) * half_tan, torch.ones_like(uu)),
+        dim=-1,
     )
-    return pooled.squeeze(0).permute(1, 2, 0).reshape(-1, 6).contiguous()
+
+    per_face_rays = []
+    zero_cls = torch.zeros(1, 6, dtype=torch.float32)
+    for face_idx in faces:
+        rot = torch.tensor(CUBEMAP_FACE_ROTATIONS[face_idx], dtype=torch.float32)
+        # Extrinsic R maps panorama -> face camera; R^T maps face camera -> panorama.
+        directions = torch.matmul(rays_cam, rot)
+        directions = directions / torch.linalg.norm(directions, dim=-1, keepdim=True)
+        pixel_plucker = torch.cat((torch.zeros_like(directions), directions), dim=-1)
+        if patch_size > 1:
+            pooled = F.avg_pool2d(
+                pixel_plucker.permute(2, 0, 1).unsqueeze(0),
+                kernel_size=patch_size,
+                stride=patch_size,
+            )
+            face_rays = pooled.squeeze(0).permute(1, 2, 0).reshape(-1, 6)
+        else:
+            face_rays = pixel_plucker.reshape(-1, 6)
+        face_rays = _apply_plucker_coordinate_frame(face_rays, frame)
+        if includes_cls:
+            if cls_mode == "mean":
+                # Average all rays on this face so each face's CLS token carries its
+                # face-specific directional Plucker ray (distinct across faces and
+                # distinct in magnitude from unit patch rays).
+                cls_ray = face_rays.mean(dim=0, keepdim=True)
+            else:
+                cls_ray = zero_cls
+            face_rays = torch.cat((cls_ray, face_rays), dim=0)
+        per_face_rays.append(face_rays)
+
+    return torch.cat(per_face_rays, dim=0).contiguous()
+
+
+def make_cubemap_plucker_grid(
+    face_image_size,
+    patch_size: int = 1,
+    face_indices=(0, 1, 2, 3, 4, 5),
+    fov: float = 90.0,
+    includes_cls: bool = False,
+    coordinate_frame: str = "opencv",
+    cls_mode: str = "mean",
+):
+    """Create average-pooled camera-local ``(o x d, d)`` Plucker rays for cubemap faces.
+
+    Faces match ``scripts/data/cubemap/generate.py``:
+    ``0:+X (right), 1:-X (left), 2:+Y (down), 3:-Y (up), 4:+Z (front), 5:-Z (back)``
+    in the OpenCV panorama frame. Setting ``coordinate_frame='hunyuan'`` rotates rays
+    to ``(x, -y, -z)`` (+Y up, -Z forward), matching ``geometry_coordinate_frame='hunyuan'``.
+    When ``includes_cls=True`` and ``cls_mode='mean'`` (default), each face's CLS token
+    receives the mean Plucker ray over that face so every face CLS token is distinct;
+    ``cls_mode='zero'`` prepends a neutral zero ray.
+    """
+    frame = _normalize_plucker_coordinate_frame(coordinate_frame)
+    cls_mode = _normalize_cubemap_cls_plucker_mode(cls_mode)
+    face_height, face_width = (int(value) for value in face_image_size)
+    patch_size = int(patch_size)
+    fov = float(fov)
+    if min(face_height, face_width, patch_size) < 1:
+        raise ValueError("Cubemap face and patch dimensions must be positive")
+    if face_height % patch_size or face_width % patch_size:
+        raise ValueError(
+            f"Cubemap face size {(face_height, face_width)} is not divisible by patch size {patch_size}"
+        )
+    if not math.isfinite(fov) or not (0.0 < fov < 180.0):
+        raise ValueError(f"Cubemap FOV must lie in (0, 180), got {fov!r}")
+    faces = tuple(int(face) for face in face_indices)
+    if not faces or any(face < 0 or face >= len(CUBEMAP_FACE_ROTATIONS) for face in faces):
+        raise ValueError(f"Invalid cubemap face_indices: {face_indices!r}")
+
+    return _make_cubemap_plucker_grid_cached(
+        face_height,
+        face_width,
+        patch_size,
+        faces,
+        fov,
+        bool(includes_cls),
+        frame,
+        cls_mode,
+    ).clone()
 
 
 def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
@@ -278,12 +449,12 @@ class CrossAttention(nn.Module):
         q = self.q_norm(q)
         k = self.k_norm(k)
 
-        with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=False, enable_mem_efficient=True):
+        with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=True):
             q, k, v = map(lambda t: rearrange(t, "b n h d -> b h n d", h=self.num_heads), (q, k, v))
             context = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, s1, -1)
 
         if self.with_dca:
-            with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=False, enable_mem_efficient=True):
+            with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=True):
                 k_dca, v_dca = map(lambda t: rearrange(t, "b n h d -> b h n d", h=self.num_heads), (k_dca, v_dca))
                 context_dca = F.scaled_dot_product_attention(q, k_dca, v_dca).transpose(1, 2).reshape(b, s1, -1)
 
@@ -343,7 +514,7 @@ class Attention(nn.Module):
         q = self.q_norm(q)  # [b, h, s, d]
         k = self.k_norm(k)  # [b, h, s, d]
 
-        with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=False, enable_mem_efficient=True):
+        with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=True):
             x = F.scaled_dot_product_attention(q, k, v)
             x = x.transpose(1, 2).reshape(B, N, -1)
 
@@ -606,6 +777,9 @@ class HunYuanDiTPlain(nn.Module):
         visible_geometry_dim: int = 64,
         plucker_ray_dim: int = 6,
         use_panorama_plucker: bool = True,
+        plucker_coordinate_frame: str = "opencv",
+        plucker_patch_pooling: str = "cubemap",
+        cubemap_cls_plucker_mode: str = "mean",
         panorama_input_size=(512, 1024),
         panorama_patch_size: int = 16,
         latent_scale_factor: float = 1.0240224054295846,
@@ -630,29 +804,13 @@ class HunYuanDiTPlain(nn.Module):
         self.qk_norm = nn.RMSNorm if qk_norm_type == "rms" else nn.LayerNorm
         self.context_dim = context_dim
         self.latent_scale_factor = float(latent_scale_factor)
-        if not math.isfinite(self.latent_scale_factor) or self.latent_scale_factor <= 0:
-            raise ValueError("latent_scale_factor must be positive and finite")
         self.latent_reconstruction_loss_weight = float(latent_reconstruction_loss_weight)
-        if not math.isfinite(self.latent_reconstruction_loss_weight) or self.latent_reconstruction_loss_weight < 0:
-            raise ValueError("latent_reconstruction_loss_weight must be finite and non-negative")
-        if sample_posterior not in (True, False, "mode"):
-            raise ValueError("sample_posterior must be true, false, or 'mode', got " f"{sample_posterior!r}")
         self.sample_posterior = sample_posterior
         self.conditioning_drop_prob = float(conditioning_drop_prob)
-        if not 0.0 <= self.conditioning_drop_prob <= 1.0:
-            raise ValueError("conditioning_drop_prob must lie in [0, 1]")
         self.timestep_sampling = str(timestep_sampling).lower()
-        if self.timestep_sampling not in {"uniform", "pointdit"}:
-            raise ValueError("timestep_sampling must be 'uniform' or 'pointdit', got " f"{timestep_sampling!r}")
         self.timestep_mu = float(timestep_mu)
         self.timestep_sigma = float(timestep_sigma)
         self.timestep_p_zero = float(timestep_p_zero)
-        if not math.isfinite(self.timestep_mu):
-            raise ValueError("timestep_mu must be finite")
-        if not math.isfinite(self.timestep_sigma) or self.timestep_sigma <= 0:
-            raise ValueError("timestep_sigma must be positive and finite")
-        if not 0.0 <= self.timestep_p_zero <= 1.0:
-            raise ValueError("timestep_p_zero must lie in [0, 1]")
 
         self.with_decoupled_ca = with_decoupled_ca
         self.decoupled_ca_dim = decoupled_ca_dim
@@ -666,36 +824,31 @@ class HunYuanDiTPlain(nn.Module):
         self.x_embedder = nn.Linear(in_channels, hidden_size, bias=True)
         self.t_embedder = TimestepEmbedder(hidden_size, hidden_size * 4, cond_proj_dim=guidance_cond_proj_dim)
 
-        # DINOv3 and the pretrained DINOv2 conditioner share context_dim but
-        # not necessarily the same feature distribution. Start as an exact
-        # identity so public Hunyuan checkpoints retain their original
-        # function, then let fine-tuning learn the alignment.
         self.context_adapter = nn.Linear(context_dim, context_dim, bias=True)
         nn.init.eye_(self.context_adapter.weight)
         nn.init.zeros_(self.context_adapter.bias)
 
-        # These conditioning projections are absent from the public checkpoint.
-        # Zero initialization makes the extended model exactly reproduce the
-        # pretrained model until fine-tuning learns to use the new conditions.
         self.visible_geometry_embedder = nn.Linear(visible_geometry_dim, hidden_size)
         nn.init.zeros_(self.visible_geometry_embedder.weight)
         nn.init.zeros_(self.visible_geometry_embedder.bias)
+
         self.use_panorama_plucker = bool(use_panorama_plucker)
+        self.plucker_coordinate_frame = _normalize_plucker_coordinate_frame(plucker_coordinate_frame)
+        self.plucker_patch_pooling = _normalize_plucker_patch_pooling(plucker_patch_pooling)
+        self.cubemap_cls_plucker_mode = _normalize_cubemap_cls_plucker_mode(cubemap_cls_plucker_mode)
         self.plucker_embedder = nn.Linear(plucker_ray_dim, context_dim)
         self.plucker_embedder.requires_grad_(self.use_panorama_plucker)
         nn.init.zeros_(self.plucker_embedder.weight)
         nn.init.zeros_(self.plucker_embedder.bias)
-        if len(panorama_input_size) != 2:
-            raise ValueError("panorama_input_size must contain [height, width], got " f"{panorama_input_size!r}")
+
         self.panorama_input_size = tuple(int(value) for value in panorama_input_size)
         self.panorama_patch_size = int(panorama_patch_size)
         panorama_plucker_rays = make_equirectangular_plucker_grid(
             self.panorama_input_size,
             self.panorama_patch_size,
+            coordinate_frame=self.plucker_coordinate_frame,
         )
         self.panorama_grid_size = tuple(dimension // self.panorama_patch_size for dimension in self.panorama_input_size)
-        if panorama_plucker_rays.shape[-1] != plucker_ray_dim:
-            raise ValueError(f"Generated Plucker dimension is {panorama_plucker_rays.shape[-1]}, " f"but plucker_ray_dim={plucker_ray_dim}")
         self.register_buffer(
             "panorama_plucker_rays",
             panorama_plucker_rays.unsqueeze(0),
@@ -826,28 +979,75 @@ class HunYuanDiTPlain(nn.Module):
         elif backbone != 2:
             raise ValueError(f"Unsupported DINO backbone version: {backbone}")
 
-        grid_size = self._uniform_grid_size(contexts.get("grid_size"), cond.shape[1])
+        proj = contexts.get("projection")
+        projection = (
+            {"equirectangular": 0, "cubemap": 1}.get(proj.lower(), -1)
+            if isinstance(proj, str)
+            else self._uniform_context_value(proj, "image feature projection", default=0)
+        )
+        if projection not in (0, 1):
+            raise ValueError(f"Unsupported image feature projection: {proj!r}")
+
+        is_cubemap = projection == 1
+        face_indices = self._uniform_face_indices(contexts.get("face_indices")) if is_cubemap else None
+        num_faces = len(face_indices) if is_cubemap else 1
+        grid_size = (
+            self._uniform_grid_size(contexts.get("grid_size"), cond.shape[1], num_faces=num_faces)
+            if is_cubemap
+            else self._uniform_grid_size(contexts.get("grid_size"), cond.shape[1])
+        )
+        grid_tokens = grid_size[0] * grid_size[1]
         includes_cls = bool(
             self._uniform_context_value(
                 contexts.get("includes_cls_token"),
                 "CLS-token flag",
-                default=cond.shape[1] == grid_size[0] * grid_size[1] + 1,
+                default=cond.shape[1] == num_faces * (grid_tokens + 1),
             )
         )
-        expected_tokens = grid_size[0] * grid_size[1] + int(includes_cls)
-        if cond.shape[1] != expected_tokens:
+        if cond.shape[1] != num_faces * (grid_tokens + int(includes_cls)):
             raise ValueError(
-                f"Condition token count {cond.shape[1]} does not match grid_size="
-                f"{grid_size} with includes_cls_token={includes_cls}"
+                f"Condition token count {cond.shape[1]} does not match "
+                f"num_faces={num_faces}, grid_size={grid_size}, includes_cls_token={includes_cls}"
             )
+
         if self.use_panorama_plucker:
-            plucker_rays = make_equirectangular_plucker_grid(grid_size, 1)
-            if includes_cls:
-                # CLS has no spatial ray. Prepending its neutral embedding keeps
-                # every patch token aligned with the corresponding panorama ray.
-                plucker_rays = torch.cat((plucker_rays.new_zeros(1, plucker_rays.shape[-1]), plucker_rays))
-            plucker_rays = plucker_rays.unsqueeze(0).to(device=cond.device, dtype=cond.dtype)
-            cond = cond + self.plucker_embedder(plucker_rays)
+            plucker_frame = getattr(self, "plucker_coordinate_frame", "opencv")
+            pooling = getattr(self, "plucker_patch_pooling", "cubemap")
+            use_pooling = pooling == "all" or (is_cubemap and pooling == "cubemap")
+            patch_size = (
+                self._uniform_context_value(
+                    contexts.get("patch_size"),
+                    "image feature patch size",
+                    default=14 if backbone == 2 else 16,
+                )
+                if use_pooling
+                else 1
+            )
+            if patch_size < 1:
+                raise ValueError(f"Invalid image feature patch_size: {patch_size}")
+            image_size = (grid_size[0] * patch_size, grid_size[1] * patch_size)
+
+            if is_cubemap:
+                fov = self._uniform_float_context_value(contexts.get("fov"), "cubemap FOV", default=90.0)
+                plucker_rays = make_cubemap_plucker_grid(
+                    image_size,
+                    patch_size,
+                    face_indices=face_indices,
+                    fov=fov,
+                    includes_cls=includes_cls,
+                    coordinate_frame=plucker_frame,
+                    cls_mode=getattr(self, "cubemap_cls_plucker_mode", "mean"),
+                )
+            else:
+                plucker_rays = make_equirectangular_plucker_grid(
+                    image_size, patch_size, coordinate_frame=plucker_frame
+                )
+                if includes_cls:
+                    # CLS has no spatial ray; prepend a neutral zero ray to keep patch tokens aligned.
+                    plucker_rays = torch.cat((plucker_rays.new_zeros(1, plucker_rays.shape[-1]), plucker_rays))
+            cond = cond + self.plucker_embedder(
+                plucker_rays.unsqueeze(0).to(device=cond.device, dtype=cond.dtype)
+            )
         cond = cond.masked_fill(drop_mask, 0)
 
         t = self.t_embedder(t, condition=kwargs.get("guidance_cond"))
@@ -936,7 +1136,37 @@ class HunYuanDiTPlain(nn.Module):
             raise ValueError(f"A batch cannot mix different {description} values")
         return int(values.item())
 
-    def _uniform_grid_size(self, value, token_count):
+    @staticmethod
+    def _uniform_float_context_value(value, description, default):
+        if value is None:
+            return float(default)
+        values = torch.as_tensor(value, dtype=torch.float32).detach().cpu().reshape(-1)
+        if values.numel() == 0:
+            return float(default)
+        first = float(values[0].item())
+        if not torch.allclose(values, values.new_full(values.shape, first), atol=1e-4, rtol=0.0):
+            raise ValueError(f"A batch cannot mix different {description} values")
+        return first
+
+    @staticmethod
+    def _uniform_face_indices(value, default=(0, 1, 2, 3, 4, 5)):
+        if value is None:
+            return tuple(default)
+        tensor = torch.as_tensor(value, dtype=torch.long).detach().cpu()
+        if tensor.ndim == 1:
+            faces = tuple(int(item) for item in tensor.tolist())
+        elif tensor.ndim == 2:
+            unique_rows = tensor.unique(dim=0)
+            if unique_rows.shape[0] != 1:
+                raise ValueError("A batch cannot mix different cubemap face_indices orderings")
+            faces = tuple(int(item) for item in unique_rows[0].tolist())
+        else:
+            raise ValueError(f"Expected 1D or 2D cubemap face_indices, got shape {tuple(tensor.shape)}")
+        if not faces or any(face < 0 or face >= len(CUBEMAP_FACE_ROTATIONS) for face in faces):
+            raise ValueError(f"Invalid cubemap face_indices: {faces!r}")
+        return faces
+
+    def _uniform_grid_size(self, value, token_count, *, num_faces=None):
         if value is not None:
             grids = torch.as_tensor(value).detach().cpu().reshape(-1, 2).unique(dim=0)
             if grids.shape[0] != 1:
@@ -945,6 +1175,20 @@ class HunYuanDiTPlain(nn.Module):
             if min(grid_size) < 1:
                 raise ValueError(f"Invalid panorama feature grid size: {grid_size}")
             return grid_size
+        if num_faces is not None:
+            if token_count % num_faces != 0:
+                raise ValueError(
+                    f"Cubemap token count {token_count} is not divisible by num_faces={num_faces}"
+                )
+            per_face = token_count // num_faces
+            for candidate in (per_face - 1, per_face):
+                side = math.isqrt(max(candidate, 0))
+                if side > 0 and side * side == candidate:
+                    return side, side
+            raise ValueError(
+                f"Cannot infer square cubemap face grid_size from token_count={token_count}, "
+                f"num_faces={num_faces}"
+            )
         if token_count in {
             self.panorama_grid_size[0] * self.panorama_grid_size[1],
             self.panorama_grid_size[0] * self.panorama_grid_size[1] + 1,
@@ -1001,7 +1245,11 @@ class HunYuanDiTPlain(nn.Module):
             "main": tokens,
             "backbone": batch.get("image_feature_backbone"),
             "grid_size": batch.get("image_feature_grid_size"),
+            "patch_size": batch.get("image_feature_patch_size"),
             "includes_cls_token": batch.get("image_features_include_cls"),
+            "projection": batch.get("image_feature_projection"),
+            "face_indices": batch.get("image_feature_face_indices"),
+            "fov": batch.get("image_feature_fov"),
         }
         return contexts, gt_latents, visible_geometry_latents
 

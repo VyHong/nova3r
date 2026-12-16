@@ -70,12 +70,16 @@ class SurfaceExtractor:
 
 class MCSurfaceExtractor(SurfaceExtractor):
     def run(self, grid_logit, *, mc_level, bounds, octree_resolution, **kwargs):
-        finite_grid = grid_logit[torch.isfinite(grid_logit)]
-        if finite_grid.numel() == 0:
+        # Lewiner MC runs on CPU. Check its range there too, avoiding the
+        # large CUDA index buffer produced by boolean indexing a dense grid.
+        grid_array = grid_logit.detach().cpu().numpy()
+        finite = np.isfinite(grid_array)
+        if not finite.any():
             raise ValueError("Cannot extract a surface from a grid with no finite values.")
 
-        grid_min = finite_grid.min().item()
-        grid_max = finite_grid.max().item()
+        grid_min = np.min(grid_array, where=finite, initial=np.inf).item()
+        grid_max = np.max(grid_array, where=finite, initial=-np.inf).item()
+        del finite
         if not (grid_min <= mc_level <= grid_max):
             raise ValueError(
                 f"Surface level {mc_level} must be within volume data range "
@@ -83,7 +87,7 @@ class MCSurfaceExtractor(SurfaceExtractor):
             )
 
         vertices, faces, normals, _ = measure.marching_cubes(
-            grid_logit.cpu().numpy(),
+            grid_array,
             mc_level,
             method="lewiner"
         )

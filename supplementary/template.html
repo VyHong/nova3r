@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PAMO3R | Supplementary Material</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%23173a85%22%2F%3E%3Cpath%20d%3D%22M6%2018Q32%208%2058%2018v28Q32%2056%206%2046Z%22%20fill%3D%22%23ecf8ff%22%2F%3E%3Cpath%20d%3D%22M6%2018l13%206v17L6%2046Zm52%200-13%206v17l13%205Z%22%20fill%3D%22%238cb9f3%22%2F%3E%3Cpath%20d%3D%22m6%2046%2013-6h26l13%206q-26%2010-52%200Z%22%20fill%3D%22%236b99e1%22%2F%3E%3Cpath%20d%3D%22M20%2031a5%205%200%200%201%205-5h14a5%205%200%200%201%205%205v5a4%204%200%200%201%207%202v6H13v-6a4%204%200%200%201%207-2Z%22%20fill%3D%22%23173a85%22%2F%3E%3C%2Fsvg%3E">
+<style>
+:root {
+  color-scheme: light;
+  color: #162439;
+  background: #e6edf9;
+  font: 100%/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --glass-edge: 1px solid #ffffffca;
+  --glass-shadow: inset 0 1px 1px #fff, inset 0 -1px 1px #8aa3cc32, 0 14px 38px #435c8420;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background:
+    radial-gradient(ellipse 65% 42rem at 3% 2%, #f7e1f3, transparent 78%),
+    radial-gradient(ellipse 72% 56rem at 100% 11%, #a6cef6, transparent 76%),
+    radial-gradient(ellipse 72% 54rem at 0 64%, #b9e8e7, transparent 73%),
+    radial-gradient(ellipse 62% 55rem at 100% 88%, #ddc9f5, transparent 77%),
+    #e7eef9;
+}
+main { width: min(1160px, calc(100% - 40px)); margin: auto; padding: 26px 0 36px; }
+header, section {
+  border: var(--glass-edge);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+}
+header {
+  position: relative; isolation: isolate; overflow: hidden;
+  display: grid; align-items: center; grid-template-columns: 1.75fr 1fr; gap: 28px;
+  margin-bottom: 22px; padding: clamp(28px, 6vw, 72px); border-radius: 40px;
+  background: linear-gradient(145deg, #fff9, #f2f6ff56 57%, #c9e5ff58);
+}
+.eyebrow { color: #405875; font-size: .9rem; font-weight: 650; margin: 0 0 16px; }
+h1, h2, h3, p { margin-top: 0; }
+h1 { font-size: clamp(3.2rem, 8vw, 6.6rem); font-weight: 720; letter-spacing: -.085em; line-height: .95; margin-bottom: 16px; }
+h1 span { color: #345fc0; }
+.subtitle { font-size: clamp(1.45rem, 3vw, 2.2rem); font-weight: 620; letter-spacing: -.035em; line-height: 1.13; margin-bottom: 14px; }
+.lead { max-width: 55ch; color: #415675; margin-bottom: 24px; }
+.hero-links { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.hero-links a {
+  display: inline-flex; align-items: center; gap: 7px; padding: 9px 16px; border: var(--glass-edge);
+  color: #233f68; border-radius: 999px; font-size: .9rem; font-weight: 650; text-decoration: none;
+  background: #ffffff6b; box-shadow: inset 0 1px 1px #fff, 0 4px 12px #46659413;
+}
+.hero-links a:hover { background: #fff; color: #233f68; }
+.hero-links a[aria-disabled="true"] {
+  color: #6b7687; background: #dfe5ee8c; border-color: #c4cddb99;
+  box-shadow: inset 0 1px 1px #ffffff66; opacity: .72; cursor: not-allowed;
+}
+.hero-links a[aria-disabled="true"]:hover { background: #dfe5ee8c; color: #6b7687; }
+.hero-links svg { width: 16px; height: 16px; flex: none; }
+.hero-nav { display: flex; gap: 10px; flex-wrap: wrap; }
+.hero-nav a {
+  display: inline-block; padding: 9px 16px; border: var(--glass-edge);
+  color: #233f68; border-radius: 999px; font-size: .9rem; font-weight: 650; text-decoration: none;
+  background: #ffffff6b; box-shadow: inset 0 1px 1px #fff, 0 4px 12px #46659413;
+}
+.hero-nav a:first-child { background: linear-gradient(180deg, #4978dc, #305bb9); color: #fff; border-color: #86a8f0; box-shadow: inset 0 1px 1px #b0c8ff90, 0 4px 12px #365eaa45; }
+.hero-nav a:hover { background: #fff; color: #233f68; }
+.mark {
+  position: relative; isolation: isolate;
+  display: grid; place-items: center;
+  width: min(110%, 400px); aspect-ratio: 1.13; justify-self: center;
+}
+.mark::before {
+  content: ""; position: absolute; z-index: -1; inset: 0 12%; border-radius: 50%;
+  border: 1px solid #ffffffd9;
+  background: radial-gradient(ellipse at 29% 20%, #ffffffdf, #fff2 43%, #6ab7f32c 69%, #b1a1ea68);
+  box-shadow: inset 0 4px 10px #fff9, inset 0 -10px 35px #6688d24c, 0 16px 36px #47669c35;
+}
+.hero-stage {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  --cycle: 20s;
+}
+.hero-stage figcaption {
+  position: absolute; bottom: 4%; margin: 0;
+  padding: 4px 12px; border: var(--glass-edge); border-radius: 999px;
+  background: #ffffffa8; color: #284469; box-shadow: 0 4px 12px #46659416;
+}
+.scan-stage { animation: panorama-stage var(--cycle) ease-in-out infinite both; }
+.scan-frame {
+  position: relative; width: 90%; aspect-ratio: 2.1; overflow: hidden;
+  border: var(--glass-edge); border-radius: 18% / 30%;
+  box-shadow: 0 10px 24px #2b477745;
+}
+.hero-panorama { width: 100%; height: 100%; display: block; object-fit: cover; }
+.scan-line {
+  position: absolute; top: 0; bottom: 0; width: 20%; left: 0;
+  background: linear-gradient(90deg, transparent, #bef0ff8c 89%, #fff);
+  box-shadow: 5px 0 15px #a5dfff; border-right: 2px solid #fff;
+  animation: scan-room var(--cycle) ease-in-out infinite both;
+}
+.latent-stage {
+  perspective: 620px; container-type: inline-size;
+  animation: latent-stage var(--cycle) ease-in-out infinite both;
+}
+.latent-grid {
+  position: absolute; width: 52%; aspect-ratio: 1;
+  background: repeating-linear-gradient(0deg, #497dc135 0 1px, transparent 1px 14%), repeating-linear-gradient(90deg, #497dc135 0 1px, transparent 1px 14%);
+  mask-image: radial-gradient(ellipse, #000, transparent 68%);
+  transform: translateY(31%) rotateX(62deg);
+}
+.latent-cube {
+  position: relative; width: 29%; aspect-ratio: 1; transform-style: preserve-3d;
+  --depth: 14.5cqw;
+  animation: cube-turn var(--cycle) ease-in-out infinite both;
+}
+.latent-cube i {
+  position: absolute; inset: 0; border: 1px solid #fff;
+  background: repeating-linear-gradient(0deg, #2e65b851 0 1px, transparent 1px 25%), repeating-linear-gradient(90deg, #2e65b851 0 1px, transparent 1px 25%), linear-gradient(145deg, #f5faffab, #6aa3e87c);
+  box-shadow: inset 0 0 20px #eefaff9e;
+  animation: cube-light var(--cycle) ease-in-out infinite both;
+}
+.latent-cube i:nth-child(1) { transform: translateZ(var(--depth)); }
+.latent-cube i:nth-child(2) { transform: rotateY(90deg) translateZ(var(--depth)); }
+.latent-cube i:nth-child(3) { transform: rotateY(180deg) translateZ(var(--depth)); }
+.latent-cube i:nth-child(4) { transform: rotateY(270deg) translateZ(var(--depth)); }
+.latent-cube i:nth-child(5) { transform: rotateX(90deg) translateZ(var(--depth)); }
+.latent-cube i:nth-child(6) { transform: rotateX(-90deg) translateZ(var(--depth)); }
+.latent-tokens { position: absolute; inset: 0; pointer-events: none; }
+.latent-token {
+  position: absolute; top: 50%; left: 50%; width: 10%; aspect-ratio: 1;
+  overflow: hidden; border: 1px solid #fff; border-radius: 25%;
+  background: repeating-linear-gradient(90deg, #f9ffff8f 0 1px, transparent 1px 26%), linear-gradient(145deg, #d7f4ff9c, #6197e8b8);
+  box-shadow: inset 0 1px 4px #fff, 0 4px 15px #5d90d378;
+  animation: gather-token var(--cycle) ease-in-out infinite both;
+  animation-delay: var(--delay, 0s);
+}
+.latent-token:nth-child(1) { --from-x: -280%; --from-y: -150%; --spin: -21deg; }
+.latent-token:nth-child(2) { --from-x: 180%; --from-y: -210%; --spin: 26deg; --delay: .14s; }
+.latent-token:nth-child(3) { --from-x: -225%; --from-y: 92%; --spin: -34deg; --delay: .22s; }
+.latent-token:nth-child(4) { --from-x: 202%; --from-y: 86%; --spin: 36deg; --delay: .32s; }
+@keyframes gather-token {
+  0%, 17% { opacity: 0; transform: translate(var(--from-x), var(--from-y)) rotate(var(--spin)) scale(.65); }
+  23%, 25% { opacity: 1; transform: translate(var(--from-x), var(--from-y)) rotate(var(--spin)); }
+  34%, 100% { opacity: 0; transform: translate(-50%, -50%) rotate(90deg) scale(.2); }
+}
+@keyframes cube-light {
+  0%, 23% { filter: none; }
+  32% { filter: brightness(1.38) saturate(1.23); }
+  42%, 100% { filter: none; }
+}
+.mesh-stage { animation: mesh-stage var(--cycle) ease-in-out infinite both; }
+.hero-turntable, .hero-still {
+  position: absolute; width: 108%; height: 86%; object-fit: contain;
+  filter: drop-shadow(0 14px 13px #24375345);
+}
+.hero-still { display: none; }
+.hero-panorama:not([src]), .hero-turntable:not([src]) { visibility: hidden; }
+.mesh-stage:not(.has-turntable) .hero-still { display: block; }
+@keyframes panorama-stage {
+  0%, 16% { opacity: 1; transform: none; filter: none; }
+  24%, 96% { opacity: 0; transform: translateY(-22%) scale(.64); filter: blur(9px); }
+  100% { opacity: 1; transform: none; filter: none; }
+}
+@keyframes scan-room {
+  0% { left: -22%; opacity: 0; }
+  4% { opacity: 1; }
+  16% { left: 100%; opacity: 1; }
+  20%, 100% { left: 100%; opacity: 0; }
+}
+@keyframes latent-stage {
+  0%, 16% { opacity: 0; transform: translateY(14%) scale(.64); filter: blur(8px); }
+  24%, 43% { opacity: 1; transform: none; filter: none; }
+  51%, 100% { opacity: 0; transform: translateY(-12%) scale(.73); filter: blur(7px); }
+}
+@keyframes cube-turn {
+  0%, 17% { transform: rotateX(-18deg) rotateY(-32deg) scale(.74); }
+  28% { transform: rotateX(-25deg) rotateY(28deg); }
+  43% { transform: rotateX(-19deg) rotateY(108deg); }
+  53%, 100% { transform: rotateX(-14deg) rotateY(153deg) scale(.78); }
+}
+@keyframes mesh-stage {
+  0%, 43% { opacity: 0; transform: translateY(13%) scale(.76); filter: blur(7px); }
+  52%, 94% { opacity: 1; transform: none; filter: none; }
+  100% { opacity: 0; transform: scale(.94); filter: blur(5px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scan-stage, .latent-stage, .hero-turntable { display: none; }
+  .mesh-stage { animation: none; }
+  .hero-still { display: block; }
+}
+section { background: linear-gradient(145deg, #fff9, #fcfdff67); border-radius: 28px; padding: clamp(16px, 3vw, 30px); }
+section + section { margin-top: 20px; }
+section.abstract { text-align: center; }
+.abstract h2 { margin-bottom: 9px; }
+.abstract-copy { max-width: 66ch; margin: 0 auto; color: #415675; }
+.method-copy { max-width: 82ch; color: #4c5970; }
+.method-image, .figure-scroll img { display: block; width: 100%; height: auto; }
+.figure-scroll { border-radius: 16px; border: 1px solid #cad9ef99; }
+.figure-scroll { overflow-x: auto; background: #e7eff8; isolation: isolate; }
+.figure-scroll img { min-width: 900px; mix-blend-mode: multiply; }
+.figure-scroll.expanded img { min-width: 1550px; }
+.figure-zoom { margin-bottom: 12px; }
+#qualitative figcaption { max-width: 82ch; margin-bottom: 14px; font-weight: 400; color: #415675; }
+.carousel { display: grid; grid-auto-flow: column; grid-auto-columns: clamp(160px, 19vw, 220px); gap: 10px; overflow-x: auto; padding: 5px 4px 10px; scroll-snap-type: x proximity; margin-bottom: 12px; }
+.scene-navigation { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.scene-navigation h2 { margin-bottom: 0; }
+.carousel-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.carousel-controls button:disabled { opacity: .5; cursor: default; }
+.scene-card { scroll-snap-align: start; min-width: 0; padding: 5px; text-align: left; border-radius: 14px; }
+.scene-card img { display: block; width: 100%; aspect-ratio: 3 / 1; border-radius: 9px; object-fit: cover; }
+button[aria-pressed="true"] { border-color: #6288cf; background-color: #c8dcffab; }
+.scene-card[aria-pressed="true"] { box-shadow: inset 0 0 0 1px #6288cf; }
+h2 { font-size: clamp(1.4rem, 3vw, 1.85rem); letter-spacing: -.035em; margin-bottom: 12px; }
+.controls { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+button { font: inherit; min-height: 42px; color: #19243a; border: 1px solid #a6bcdd80; background-color: #fff9; border-radius: 999px; padding: 7px 14px; box-shadow: inset 0 1px 1px #fff, 0 2px 6px #44639412; }
+button { cursor: pointer; }
+button:hover { background-color: #fff; }
+:focus-visible { outline: 3px solid #4c69c4; outline-offset: 3px; }
+.viewport { position: relative; border-radius: 18px; overflow: hidden; background: #eaf0f9; border: 1px solid #a6bcdd80; }
+canvas { display: block; width: 100%; height: clamp(395px, 55vw, 690px); touch-action: none; cursor: grab; }
+canvas:active { cursor: grabbing; }
+canvas:focus-visible { outline-offset: -4px; }
+#status { position: absolute; z-index: 2; bottom: 12px; left: 12px; max-width: calc(100% - 24px); background: #fffdf4eb; border: var(--glass-edge); border-radius: 999px; padding: 5px 10px; margin: 0; font-size: .85rem; pointer-events: none; }
+.viewer-legend {
+  position: absolute; z-index: 2; right: 12px; bottom: 12px;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  background: #fffdf4eb; border: var(--glass-edge); border-radius: 999px;
+  padding: 5px 12px; margin: 0; font-size: .82rem; color: #243652;
+  pointer-events: none; transition: opacity .2s ease;
+}
+.viewport[data-shaded="true"] .viewer-legend { opacity: 0; }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.legend-swatch { width: 11px; height: 11px; border-radius: 50%; border: 1px solid #1624392e; flex: none; }
+.legend-swatch.visible { background: linear-gradient(135deg, #d2bc9e, #71815d 52%, #4e6382); }
+.legend-swatch.occluded { background: linear-gradient(135deg, #f38b9b, #d85a6f); }
+figure { margin: 0; }
+figcaption { font-size: .9rem; font-weight: 650; margin-bottom: 7px; }
+.panorama-inset {
+  position: absolute; z-index: 2; right: 14px; top: 14px;
+  width: clamp(140px, 24%, 295px); padding: 7px;
+  border: var(--glass-edge); border-radius: 14px;
+  background: #eff6f9e8; box-shadow: 0 8px 25px #12294550;
+  pointer-events: none;
+}
+.panorama-inset figcaption { margin: 0 4px 4px; font-size: .875rem; }
+.panorama-media { position: relative; aspect-ratio: 2; overflow: hidden; border-radius: 10px; background: #dce8f7; }
+#panorama { display: block; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity .22s ease; }
+.panorama-media[data-state="ready"] #panorama { opacity: 1; }
+.loading-mask {
+  position: absolute; inset: 0; z-index: 1; display: grid; place-items: center;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity .22s ease, visibility 0s linear .22s;
+  background: radial-gradient(ellipse at 48% 40%, #d9e8fc, #edf3fb);
+}
+[data-state="loading"] > .loading-mask {
+  opacity: 1; visibility: visible; transition: none;
+}
+.loading-track {
+  position: relative; overflow: hidden;
+  width: clamp(108px, 30%, 220px); height: 7px; border-radius: 999px;
+  background: #afc6e68c; box-shadow: inset 0 1px 2px #5b7aa936;
+}
+.loading-fill {
+  display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, #527de0, #81b8f8);
+  transform: scaleX(var(--load-fraction, 0)); transform-origin: left center;
+  transition: transform .16s ease-out;
+}
+[data-state="ready"] > .loading-mask {
+  transition: opacity .22s ease .17s, visibility 0s linear .39s;
+}
+.panorama-media .loading-track { width: 64%; height: 4px; }
+.panorama-error {
+  display: none; position: absolute; inset: 0; margin: 0; padding: 6px;
+  place-items: center; color: #2a4568; text-align: center; font-size: .85rem;
+}
+.panorama-media[data-state="error"] .panorama-error { display: grid; }
+@media (prefers-reduced-motion: reduce) {
+  #panorama, .loading-fill, .loading-mask, [data-state="ready"] > .loading-mask { transition: none; }
+}
+#instructions { font-size: .875rem; color: #4c5970; margin: 10px 0 0; }
+.carousel, .figure-scroll, .table-scroll {
+  scrollbar-color: #7899c5 #e1ebf5;
+  scrollbar-width: thin;
+}
+.results-note { max-width: 86ch; color: #415675; margin-bottom: 14px; }
+.table-scroll {
+  min-width: 0; overflow-x: auto; border: 1px solid #b7cce48c;
+  border-radius: 16px; background: #e8f1fa9c;
+  box-shadow: inset 0 1px 1px #fff;
+}
+.results-table { border-collapse: collapse; width: 100%; font-size: .9rem; font-variant-numeric: tabular-nums; }
+.benchmark { min-width: 790px; }
+.compact { min-width: 340px; }
+.results-table caption { padding: 13px 14px 9px; text-align: left; font-weight: 700; }
+.results-table th, .results-table td { padding: 7px 10px; border-bottom: 1px solid #9bb5d340; text-align: right; }
+.results-table thead th { background: #c9daed8c; font-weight: 650; white-space: nowrap; }
+.results-table thead th[scope="colgroup"] { text-align: center; }
+.results-table thead th:first-child[rowspan], .compact thead th:first-child, .results-table tbody th { text-align: left; }
+.results-table tbody tr:nth-child(even) { background-color: #f3f8ff8c; }
+.results-table tbody th[scope="row"] { font-weight: 550; }
+.results-table .dataset th { background: #c7dcefaa; color: #2a476d; font-weight: 700; }
+.results-table tbody tr:last-child > * { border-bottom: 0; }
+.results-table .best { background: #9dbfebbf; color: #132e55; font-weight: 750; }
+.results-table .runner-up { background: #cfe3f8df; }
+.ablation-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px; }
+@media (max-width: 860px) { header { gap: 12px; } .ablation-grid { grid-template-columns: 1fr; } }
+@media (max-width: 560px) { main { width: calc(100% - 24px); } header { grid-template-columns: 1fr; border-radius: 28px; } .mark { grid-row: 1; justify-self: center; width: min(100%, 225px); } .carousel { grid-auto-columns: minmax(155px, 60%); } canvas { height: clamp(340px, 86vw, 420px); } .scene-navigation { align-items: start; flex-direction: column; } .panorama-inset { right: 8px; top: 8px; width: 132px; } .viewer-legend { right: 8px; bottom: 48px; padding: 4px 9px; gap: 8px; font-size: .75rem; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div>
+    <p class="eyebrow">Supplementary material</p>
+    <h1>PAMO<span>3R</span></h1>
+    <p class="subtitle">Panoramic Amodal 3D Reconstruction</p>
+    <p class="lead">Recover visible and occluded indoor surfaces from a single 360° RGB panorama.</p>
+    <!-- To enable these links later, add href="..." target="_blank" rel="noopener" and remove aria-disabled="true" -->
+    <div class="hero-links" role="group" aria-label="Paper and code">
+      <a aria-disabled="true" title="Paper coming soon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h6"/></svg>
+        <span>Paper</span>
+      </a>
+      <a aria-disabled="true" title="GitHub repository coming soon">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+    <nav class="hero-nav" aria-label="On this page">
+      <a href="#results">Explore reconstructions</a>
+      <a href="#method">View method</a>
+      <a href="#qualitative">Qualitative results</a>
+      <a href="#quantitative">Quantitative results</a>
+      <a href="#ablation">Ablations</a>
+    </nav>
+  </div>
+  <div class="mark" aria-hidden="true">
+    <figure class="hero-stage scan-stage">
+      <div class="scan-frame">
+        <img class="hero-panorama" alt="">
+        <div class="scan-line"></div>
+      </div>
+      <figcaption>Input panorama</figcaption>
+    </figure>
+    <figure class="hero-stage latent-stage">
+      <div class="latent-grid"></div>
+      <div class="latent-cube"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="latent-tokens"><i class="latent-token"></i><i class="latent-token"></i><i class="latent-token"></i><i class="latent-token"></i></div>
+      <figcaption>Scene latent</figcaption>
+    </figure>
+    <figure class="hero-stage mesh-stage">
+      <img class="hero-turntable" alt="">
+      <img class="hero-still" src="__HERO_MESH__" alt="">
+      <figcaption>Reconstructed mesh</figcaption>
+    </figure>
+  </div>
+</header>
+<section id="results" aria-labelledby="explorer">
+  <div class="scene-navigation">
+    <h2 id="explorer">Interactive results</h2>
+    <div class="carousel-controls">
+      <button id="previous" type="button" aria-controls="scene">Previous scene</button>
+      <button id="next" type="button" aria-controls="scene">Next scene</button>
+    </div>
+  </div>
+  <p id="scene-distribution" class="results-note">The viewer includes both in-distribution and out-of-distribution input panoramas. Displayed meshes are spatially quantized for compact offline browser viewing.</p>
+  <div id="scene" class="carousel" role="group" aria-label="Choose an input panorama" aria-describedby="scene-distribution"></div>
+  <div class="controls">
+    <button id="mode" type="button">Inside view</button>
+    <button id="reset" type="button">Reset view</button>
+    <button id="shading" type="button" aria-pressed="false">Geometry shading</button>
+  </div>
+  <div class="viewport" id="mesh-viewport" data-state="loading">
+    <canvas id="view" tabindex="0" aria-label="Interactive 3D mesh" aria-describedby="instructions" aria-busy="true"></canvas>
+    <div class="loading-mask" aria-hidden="true"><span class="loading-track"><span class="loading-fill"></span></span></div>
+    <figure class="panorama-inset">
+      <figcaption>Input panorama</figcaption>
+      <div class="panorama-media" id="panorama-media" data-state="loading" aria-busy="true">
+        <img id="panorama" alt="Equirectangular input panorama">
+        <div class="loading-mask" aria-hidden="true"><span class="loading-track"><span class="loading-fill"></span></span></div>
+        <p class="panorama-error">Panorama unavailable</p>
+      </div>
+    </figure>
+    <p id="status" role="status">Loading mesh…</p>
+    <div class="viewer-legend" aria-label="Mesh color key">
+      <span class="legend-item"><i class="legend-swatch visible" aria-hidden="true"></i>Visible (input RGB)</span>
+      <span class="legend-item"><i class="legend-swatch occluded" aria-hidden="true"></i>Occluded (completed)</span>
+    </div>
+  </div>
+  <p id="instructions">Drag or use arrow keys to orbit. Use WASD to move (Q/E for down/up). Middle-drag or Shift-drag to pan. Scroll, pinch, or press +/− to move closer or farther away. The ceiling is hidden when the camera is outside the room. Choose Inside view to start from the input camera.</p>
+</section>
+<section class="abstract" id="abstract" aria-labelledby="abstract-heading">
+  <h2 id="abstract-heading">Overview</h2>
+  <p class="abstract-copy">PAMO3R reconstructs visible and occluded indoor surfaces from a single 360° RGB panorama. It adapts a pretrained 3D object generator to represent open scene geometry with unsigned distance fields and conditions generation on panoramic image features and estimated visible geometry. The supplementary results show how this approach recovers room layout and completes structures hidden in the input.</p>
+</section>
+<section id="method" aria-labelledby="method-heading">
+  <h2 id="method-heading">Method</h2>
+  <p class="method-copy">PAMO3R adapts the pretrained Hunyuan3D object generator to indoor scenes. In the first stage, it fine-tunes the VAE decoder to predict unsigned distance fields, which support open surfaces. In the second stage, it conditions scene generation on DINOv2 features with camera-ray embeddings and visible geometry estimated by PaGeR.</p>
+  <figure>
+    <img class="method-image" loading="lazy" decoding="async" src="__METHOD_FIGURE__" width="1801" height="562" alt="Two-stage PAMO3R pipeline showing UDF autoencoder adaptation and panorama-conditioned scene generation.">
+  </figure>
+</section>
+<section id="qualitative" aria-labelledby="qualitative-heading">
+  <h2 id="qualitative-heading">Qualitative results</h2>
+  <figure>
+    <figcaption>Results on 3D-FRONT, SAGE-10K, ScanNet++, and in-the-wild panoramas. Each group shows the input and reconstructed views for PAMO3R and the baselines, with ground truth where available.</figcaption>
+    <button class="figure-zoom" id="comparison-zoom" aria-controls="comparison-figure" aria-pressed="false" type="button">Enlarge figure</button>
+    <div id="comparison-figure" class="figure-scroll" role="region" aria-label="Scrollable qualitative comparison figure" tabindex="0">
+      <img loading="lazy" decoding="async" src="__COMPARISON_FIGURE__" width="502" height="332" alt="Paper Figure 3 comparing VolFill, PaGeR, LaRI, NOVA3R, GenRecon, and PAMO3R on eight panoramas. Rows show the input, each method, and available ground truth.">
+    </div>
+  </figure>
+</section>
+__RESULT_TABLES__
+</main>
+<noscript>Enable JavaScript to use the interactive viewer.</noscript>
+<script type="application/json" id="scenes">__SCENE_DATA__</script>
+<script type="text/plain" id="mesh-worker">/*__MESH_WORKER__*/</script>
+__FIRST_MESH__
+<script>/*__VIEWER__*/</script>
+__DEFERRED_ASSETS__
+</body>
+</html>

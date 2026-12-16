@@ -15,7 +15,7 @@ def sample_rgb(rgb,u,v):
     a=(x-x0)[:,None];b=(y-y0)[:,None]
     return np.rint((1-b)*((1-a)*rgb[y0,x0]+a*rgb[y0,x1])+b*((1-a)*rgb[y1,x0]+a*rgb[y1,x1])).astype(np.uint8)
 
-HIDDEN_RGB = [112, 139, 157]  # Muted slate blue (#708b9d).
+HIDDEN_RGB = [235, 114, 132]  # Coral (#eb7284).
 
 
 def extend_color_to_local_occlusions(vertices, visible, depth_gap,
@@ -144,6 +144,8 @@ class Editor:
         self.landmarks = []
         self.pending_bearing = None
         self.landmark_artists = []
+        self.selected_pair = None
+        self.landmark_pair_artists = []
         self.fit_errors = None
         self.updating_pose = False
         self.fig = plt.figure(figsize=(15, 9))
@@ -160,6 +162,7 @@ class Editor:
         self.fig.canvas.mpl_connect('button_release_event', self.mouse_up)
         self.fig.canvas.mpl_connect('motion_notify_event', self.mouse_move)
         self.fig.canvas.mpl_connect('scroll_event', self.scroll)
+        self.fig.canvas.mpl_connect('key_press_event', self.key_press)
         self.sliders = []
         labels = ['Camera X (m)', 'Camera Y (m)', 'Camera Z (m)', 'Pitch X (deg)', 'Yaw Y (deg)', 'Roll Z (deg)']
         for i, label in enumerate(labels):
@@ -182,6 +185,9 @@ class Editor:
                                     (.50, 'Save landmarks', self.save_landmarks)]:
             button = Button(self.fig.add_axes([x, .315, .21, .04]), label)
             button.on_clicked(callback); self.buttons.append(button)
+        button = Button(self.fig.add_axes([.73, .315, .23, .04]), 'Delete selected pair')
+        button.on_clicked(self.delete_selected_pair)
+        self.buttons.append(button)
         self.landmark_status = self.fig.text(.04, .365, '', fontsize=10)
         landmark_path = getattr(args, 'landmarks', None)
         if landmark_path:
@@ -197,7 +203,32 @@ class Editor:
             if event.key and 'shift' in event.key:
                 self.pick_landmark(event)
             else:
+                for artist, index in self.landmark_pair_artists:
+                    if artist.axes == event.inaxes and artist.contains(event)[0]:
+                        self.selected_pair = index
+                        self.drag = None
+                        self.draw_landmarks()
+                        self.fig.canvas.draw_idle()
+                        return
                 self.drag = (event.x, event.y)
+
+    def key_press(self, event):
+        if event.key in ('delete', 'backspace'):
+            self.delete_selected_pair()
+
+    def delete_selected_pair(self, _=None):
+        if self.selected_pair is None:
+            self.status.set_text('Click a numbered landmark in either pane to select its pair.')
+            self.fig.canvas.draw_idle()
+            return
+        index = self.selected_pair
+        del self.landmarks[index]
+        self.selected_pair = None
+        self.fit_errors = None
+        self.save_landmarks()
+        self.draw_landmarks()
+        self.status.set_text(f'Deleted pair {index+1}. Landmarks saved; fit camera again to update the pose.')
+        self.fig.canvas.draw_idle()
 
     def mouse_up(self, event):
         self.drag = None
@@ -290,11 +321,12 @@ class Editor:
         for artist in self.landmark_artists:
             artist.remove()
         self.landmark_artists = []
+        self.landmark_pair_artists = []
         view = Rotation.from_euler('yx', self.view_angles, degrees=True).as_matrix()
         pano = Rotation.from_euler('xyz', self.values[3:], degrees=True).as_matrix()
         width, height = self.args.preview_width, self.args.preview_height
         focal = width/(2*np.tan(np.deg2rad(self.fov)/2))
-        def marker(ax, direction, label, color):
+        def marker(ax, direction, label, color, index=None):
             d = np.asarray(direction) @ view
             if d[2] >= -1e-8:
                 return
@@ -303,19 +335,26 @@ class Editor:
                 artist = ax.text(x, y, label, color='white', fontsize=10, ha='center', va='center',
                                  bbox=dict(boxstyle='circle,pad=.15', facecolor=color, alpha=.8), clip_on=True)
                 self.landmark_artists.append(artist)
+                if index is not None:
+                    self.landmark_pair_artists.append((artist, index))
         for i, pair in enumerate(self.landmarks):
-            marker(self.ax_image, np.asarray(pair['panorama_direction']) @ pano.T, str(i+1), 'darkorange')
-            marker(self.ax, np.asarray(pair['mesh_point'])-self.values[:3], str(i+1), 'teal')
+            selected = i == self.selected_pair
+            marker(self.ax_image, np.asarray(pair['panorama_direction']) @ pano.T, str(i+1), 'crimson' if selected else 'darkorange', i)
+            marker(self.ax, np.asarray(pair['mesh_point'])-self.values[:3], str(i+1), 'crimson' if selected else 'teal', i)
         if self.pending_bearing is not None:
             marker(self.ax_image, np.asarray(self.pending_bearing) @ pano.T, '+', 'red')
         self.landmark_status.set_text(f'{len(self.landmarks)} pairs. Shift-click panorama, then matching mesh point. '
-                                      + ('Waiting for mesh point.' if self.pending_bearing is not None else 'Drag to look around.'))
+                                      + ('Waiting for mesh point.' if self.pending_bearing is not None else
+                                         f'Pair {self.selected_pair+1} selected; Delete removes it.' if self.selected_pair is not None else
+                                         'Click a number to select; Delete removes the pair.'))
 
     def undo_landmark(self, _=None):
         if self.pending_bearing is not None:
             self.pending_bearing = None
         elif self.landmarks:
             self.landmarks.pop()
+            if self.selected_pair is not None and self.selected_pair >= len(self.landmarks):
+                self.selected_pair = None
         self.fit_errors = None
         self.save_landmarks()
         self.draw_landmarks()
@@ -397,11 +436,11 @@ class Editor:
         colors[visible, :3] = sample_rgb(self.rgb, u, v)
         mesh = self.mesh.copy()
         mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, vertex_colors=colors)
-        for suffix in ('ply', 'glb'):
-            path = self.args.output/f'mesh_panorama_aligned.{suffix}'
-            mesh.export(path); print(f'Saved {path}', flush=True)
+        path = self.args.output/'mesh_panorama_aligned.ply'
+        mesh.export(path)
+        print(f'Saved {path}', flush=True)
         np.savez_compressed(self.args.output/'visibility.npz', visible=visible, raw_visible=raw, depth_gap=gap)
-        self.status.set_text(f'Exported PLY + GLB; {visible.mean():.1%} colored. Pose saved.')
+        self.status.set_text(f'Exported PLY; {visible.mean():.1%} colored. Pose saved.')
         self.fig.canvas.draw_idle()
 
 

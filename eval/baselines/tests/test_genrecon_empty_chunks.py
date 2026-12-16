@@ -36,7 +36,7 @@ class EmptyChunkTests(unittest.TestCase):
             sparse_structure_sampler=None, shape_slat_sampler=None,
             sparse_structure_sampler_params={}, shape_slat_sampler_params={},
             shape_slat_normalization={'std': [1.], 'mean': [0.]},
-            _require_run_components=lambda kind: None,
+            _require_run_components=lambda *args, **kwargs: None,
             _encode_scene=lambda images, res: cond_features,
             _prep_extrinsics_intrinsics=lambda *args: (None, None),
             _build_global_dense_cond=lambda *args, **kwargs: [dict(cond=None, neg_cond=None)] * n,
@@ -77,3 +77,24 @@ class EmptyChunkTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GeometryOnlyRequirementsTests(unittest.TestCase):
+    def make_pipeline(self):
+        cls = pipeline.ImagesTo3DPipeline
+        obj = cls.__new__(cls)
+        obj.models = {key: object() for key in (
+            'sparse_structure_flow_model', 'sparse_structure_decoder',
+            'shape_slat_decoder', 'shape_slat_flow_model_512')}
+        for key in ('image_cond_model', 'sparse_structure_sampler',
+                    'sparse_structure_sampler_params', 'shape_slat_sampler',
+                    'shape_slat_sampler_params', 'shape_slat_normalization'):
+            setattr(obj, key, object())
+        return obj
+
+    def test_geometry_only_accepts_missing_texture_stages(self):
+        self.make_pipeline()._require_run_components('512', geometry_only=True)
+
+    def test_textured_path_still_requires_texture_stages(self):
+        with self.assertRaisesRegex(RuntimeError, 'tex_slat'):
+            self.make_pipeline()._require_run_components('512')

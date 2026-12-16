@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import tempfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -402,6 +404,24 @@ def unproject_erp_depth(
     )
 
 
+def erp_unit_rays(height: int, width: int) -> np.ndarray:
+    """Return the OpenCV camera rays through the centers of ERP pixels."""
+    u = (np.arange(width, dtype=np.float32) + 0.5) / width
+    v = (np.arange(height, dtype=np.float32) + 0.5) / height
+    longitude = (u - 0.5) * (2 * np.pi)
+    latitude = (v - 0.5) * np.pi
+    longitude, latitude = np.meshgrid(longitude, latitude)
+    cos_latitude = np.cos(latitude)
+    return np.stack(
+        (
+            np.sin(longitude) * cos_latitude,
+            np.sin(latitude),
+            np.cos(longitude) * cos_latitude,
+        ),
+        axis=-1,
+    )
+
+
 def unproject_erp_range(
     radial_depth: np.ndarray,
     world_to_camera: np.ndarray,
@@ -417,22 +437,7 @@ def unproject_erp_range(
             f"Expected ERP range shaped [H, W] or [1, H, W], got {radial_depth.shape}"
         )
 
-    height, width = radial_depth.shape
-    u = (np.arange(width, dtype=np.float32) + 0.5) / width
-    v = (np.arange(height, dtype=np.float32) + 0.5) / height
-    longitude = (u - 0.5) * (2 * np.pi)
-    latitude = (v - 0.5) * np.pi
-    longitude, latitude = np.meshgrid(longitude, latitude)
-    cos_latitude = np.cos(latitude)
-    rays = np.stack(
-        (
-            np.sin(longitude) * cos_latitude,
-            np.sin(latitude),
-            np.cos(longitude) * cos_latitude,
-        ),
-        axis=-1,
-    )
-    points_camera = rays * radial_depth[..., None]
+    points_camera = erp_unit_rays(*radial_depth.shape) * radial_depth[..., None]
 
     w2c = np.asarray(world_to_camera, dtype=np.float32)
     if w2c.shape == (3, 4):
@@ -561,6 +566,7 @@ def align_prediction_to_target(
     seed: int,
     max_iterations: int = 300,
     lr: float = 0.02,
+    centered_init: bool = False,
 ) -> tuple[np.ndarray, float, np.ndarray]:
     """Align a prediction to GT with the scale/translation fit used by evaluate_pcd."""
     import torch
@@ -570,9 +576,28 @@ def align_prediction_to_target(
     if not len(prediction) or not len(target):
         raise ValueError("Cannot align empty point clouds")
 
+    prediction = np.asarray(prediction, dtype=np.float32)
+    target = np.asarray(target, dtype=np.float32)
+
+    if centered_init:
+        pred_center = np.median(prediction, axis=0).astype(np.float64)
+        target_center = np.median(target, axis=0).astype(np.float64)
+        pred_radius = float(np.median(np.linalg.norm(prediction - pred_center, axis=1)))
+        target_radius = float(np.median(np.linalg.norm(target - target_center, axis=1)))
+        init_scale = (
+            target_radius / pred_radius
+            if np.isfinite(pred_radius) and np.isfinite(target_radius) and pred_radius > 1e-8 and target_radius > 1e-8
+            else 1.0
+        )
+        fit_prediction = ((prediction - pred_center) * init_scale).astype(np.float32)
+        fit_target = (target - target_center).astype(np.float32)
+    else:
+        fit_prediction = prediction
+        fit_target = target
+
     torch_device = torch.device(device)
-    prediction_tensor = torch.as_tensor(prediction, dtype=torch.float32, device=torch_device).unsqueeze(0)
-    target_tensor = torch.as_tensor(target, dtype=torch.float32, device=torch_device).unsqueeze(0)
+    prediction_tensor = torch.as_tensor(fit_prediction, dtype=torch.float32, device=torch_device).unsqueeze(0)
+    target_tensor = torch.as_tensor(fit_target, dtype=torch.float32, device=torch_device).unsqueeze(0)
     cuda_devices = []
     if torch_device.type == "cuda":
         cuda_devices = [torch_device.index if torch_device.index is not None else torch.cuda.current_device()]
@@ -589,10 +614,18 @@ def align_prediction_to_target(
             return_transform=True,
         )
 
+    scale_value = float(scale.reshape(-1)[0].item())
+    shift_value = shift.reshape(-1, 3)[0].detach().cpu().numpy().astype(np.float64)
+    if centered_init:
+        total_scale = float(init_scale * scale_value)
+        total_shift = (target_center + shift_value - total_scale * pred_center).astype(np.float32)
+        aligned_np = (prediction * total_scale + total_shift).astype(np.float32)
+        return aligned_np, total_scale, total_shift
+
     return (
         aligned[0].detach().cpu().numpy(),
-        float(scale.reshape(-1)[0].item()),
-        shift.reshape(-1, 3)[0].detach().cpu().numpy(),
+        scale_value,
+        shift_value.astype(np.float32),
     )
 
 
@@ -628,6 +661,7 @@ def evaluate_point_clouds(
     alignment_iterations: int = DEFAULT_ALIGNMENT_ITERATIONS,
     alignment_lr: float = DEFAULT_ALIGNMENT_LR,
     prealigned: bool = False,
+    centered_init: bool = False,
 ) -> tuple[np.ndarray, dict]:
     """Run the shared baseline alignment and point-cloud metric protocol."""
     from eval.mv_recon.metric import accuracy, completion
@@ -642,6 +676,7 @@ def evaluate_point_clouds(
             seed=seed,
             max_iterations=alignment_iterations,
             lr=alignment_lr,
+            centered_init=centered_init,
         )
     chamfer_forward, accuracy_median = accuracy(target, aligned)
     chamfer_backward, completion_median = completion(target, aligned)
@@ -789,7 +824,10 @@ def panorama_visibility_mask(target, camera_center, vertices, faces, tolerance=0
     return visible
 
 
-def align_lari_pointmap(pointmap, vertices, faces, world_to_camera, intrinsics, valid_pixels):
+def align_lari_pointmap(pointmap, vertices, faces, world_to_camera, intrinsics, valid_pixels,
+                        *, refinement_target=None, device="cuda", seed=0,
+                        max_iterations=300, lr=0.02, alignment_points=100_000,
+                        projection="cubemap"):
     """Fit camera-space scale and Z shift from first-layer pixel correspondences.
 
     Uses the least-squares transform family in LaRI's native evaluator. The
@@ -799,11 +837,32 @@ def align_lari_pointmap(pointmap, vertices, faces, world_to_camera, intrinsics, 
 
     height, width, layers, _ = pointmap.shape
     image_h, image_w = valid_pixels.shape
-    intrinsic = np.asarray(intrinsics, dtype=np.float64).copy()
-    intrinsic[0] *= width / image_w
-    intrinsic[1] *= height / image_h
     xx, yy = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
-    directions = np.stack([xx, yy, np.ones_like(xx)], axis=-1) @ np.linalg.inv(intrinsic).T
+    if projection == "erp":
+        if image_w != 2 * image_h or height != width:
+            raise ValueError("LaRI ERP alignment expects a 2:1 input padded to a square pointmap")
+        # ImageOps.pad fits a 2:1 panorama into the central half of the square.
+        # Keep native predicted XYZ; only GT correspondence rays are spherical.
+        content_h = height / 2
+        top = height / 4
+        u, v = xx / width, (yy - top) / content_h
+        content = (v >= 0) & (v < 1)
+        longitude, latitude = (u - .5) * (2 * np.pi), (v - .5) * np.pi
+        directions = np.stack([np.sin(longitude) * np.cos(latitude),
+                               np.sin(latitude), np.cos(longitude) * np.cos(latitude)], axis=-1)
+        px = np.clip((u * image_w).astype(int), 0, image_w - 1)
+        py = np.clip((v * image_h).astype(int), 0, image_h - 1)
+        pixel_valid = content & valid_pixels[py, px]
+    elif projection == "cubemap":
+        intrinsic = np.asarray(intrinsics, dtype=np.float64).copy()
+        intrinsic[0] *= width / image_w
+        intrinsic[1] *= height / image_h
+        directions = np.stack([xx, yy, np.ones_like(xx)], axis=-1) @ np.linalg.inv(intrinsic).T
+        px = np.minimum((xx * image_w / width).astype(int), image_w - 1)
+        py = np.minimum((yy * image_h / height).astype(int), image_h - 1)
+        pixel_valid = valid_pixels[py, px]
+    else:
+        raise ValueError(f"Unsupported LaRI alignment projection: {projection}")
     c2w = np.linalg.inv(world_to_camera)
     world_directions = directions @ c2w[:3, :3].T
     origins = np.broadcast_to(c2w[:3, 3], world_directions.shape)
@@ -812,14 +871,18 @@ def align_lari_pointmap(pointmap, vertices, faces, world_to_camera, intrinsics, 
     scene.add_triangles(o3d.core.Tensor(np.asarray(vertices, dtype=np.float32)),
                         o3d.core.Tensor(np.asarray(faces, dtype=np.uint32)))
     depth = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
-    px = np.minimum((xx * image_w / width).astype(int), image_w - 1)
-    py = np.minimum((yy * image_h / height).astype(int), image_h - 1)
-    mask = (np.isfinite(depth) & (depth > 0) & valid_pixels[py, px]
-            & np.isfinite(pointmap[:, :, 0]).all(axis=-1))
+    mask = (np.isfinite(depth) & (depth > 0) & pixel_valid
+            & np.isfinite(pointmap[:, :, 0]).all(axis=-1)
+            & np.any(pointmap[:, :, 0] != 0, axis=-1))
     if mask.sum() < 3:
         raise ValueError("LaRI alignment requires at least 3 valid first-hit correspondences")
+    if alignment_points < 3:
+        raise ValueError("LaRI alignment requires at least 3 fitting points")
     pred = pointmap[:, :, 0][mask].astype(np.float64)
     target = directions[mask] * depth[mask, None]
+    if len(pred) > alignment_points:
+        indices = np.random.default_rng(seed).choice(len(pred), alignment_points, replace=False)
+        pred, target = pred[indices], target[indices]
     pred_z_mean, target_z_mean = pred[:, 2].mean(), target[:, 2].mean()
     denominator = np.mean(np.sum(pred * pred, axis=1)) - pred_z_mean ** 2
     if denominator <= 1e-12:
@@ -828,16 +891,51 @@ def align_lari_pointmap(pointmap, vertices, faces, world_to_camera, intrinsics, 
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError(f"Invalid LaRI alignment scale: {scale}")
     z_shift = target_z_mean - scale * pred_z_mean
-    aligned_camera = pointmap.reshape(-1, 3).astype(np.float64) * scale
+    points = (pointmap[pixel_valid] if projection == "erp" else pointmap).reshape(-1, 3).astype(np.float64)
+    points = points[np.isfinite(points).all(axis=1) & np.any(points != 0, axis=1)]
+    aligned_camera = points * scale
     aligned_camera[:, 2] += z_shift
+    details = {
+        "camera_z_shift": float(z_shift), "correspondence_points": int(mask.sum()),
+        "initialization_fit_points": len(pred), "alignment_point_cap": alignment_points,
+        "alignment_seed": seed,
+        "alignment_method": "lari_first_layer_scale_camera_z_shift",
+    }
+    shift_camera = np.array([0., 0., z_shift])
+    if refinement_target is not None:
+        # Both clouds stay in this face's camera frame throughout refinement.
+        target_camera = (np.asarray(refinement_target) @ world_to_camera[:3, :3].T
+                         + world_to_camera[:3, 3])
+        fit_prediction = sample_points(aligned_camera, alignment_points, seed)
+        fit_target = sample_points(target_camera, alignment_points, seed)
+        _, refinement_scale, refinement_shift = align_prediction_to_target(
+            fit_prediction, fit_target, device=device, seed=seed,
+            max_iterations=max_iterations, lr=lr,
+        )
+        aligned_camera = aligned_camera * refinement_scale + refinement_shift
+        details.update({
+            "alignment_sampling": "uniform_without_replacement_v1",
+            "refinement_fit_points": len(fit_prediction),
+            "refinement_target_points": len(fit_target),
+            "alignment_method": "lari_first_layer_initialized_camera_frustum_chamfer",
+            "initial_scale": float(scale),
+            "initial_camera_z_shift": float(z_shift),
+            "refinement_scale": float(refinement_scale),
+            "refinement_camera_shift": refinement_shift.tolist(),
+        })
+        scale *= refinement_scale
+        shift_camera = refinement_scale * shift_camera + refinement_shift
+        details["camera_shift"] = shift_camera.tolist()
+    if projection == "erp":
+        details["alignment_method"] = ("lari_first_layer_initialized_camera_erp_chamfer"
+            if refinement_target is not None else "lari_first_layer_erp_scale_camera_z_shift")
+        details["correspondence_projection"] = "spherical_erp_pixel_centers_v1"
+        details["padding_policy"] = "exclude_centered_square_padding_all_layers"
     aligned_world = aligned_camera @ c2w[:3, :3].T + c2w[:3, 3]
     aligned_world = aligned_world[np.isfinite(aligned_world).all(axis=1)]
     # Equivalent transform applied to already world-space raw predictions.
-    shift_world = (1 - scale) * c2w[:3, 3] + z_shift * c2w[:3, 2]
-    return aligned_world.astype(np.float32), float(scale), shift_world, {
-        "camera_z_shift": float(z_shift), "correspondence_points": int(mask.sum()),
-        "alignment_method": "lari_first_layer_scale_camera_z_shift",
-    }
+    shift_world = (1 - scale) * c2w[:3, 3] + shift_camera @ c2w[:3, :3].T
+    return aligned_world.astype(np.float32), float(scale), shift_world, details
 
 
 def face_target_mask(target, world_to_camera, intrinsics, valid_pixels):
@@ -941,8 +1039,8 @@ def build_evaluation_summary(
 def write_evaluation_results(records: list[dict], summary: dict, output_dir: Path) -> None:
     """Write the baseline result artifacts shared by standalone and Lightning evaluation."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "results.json").write_text(json.dumps(records, indent=2))
-    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    atomic_json(output_dir / "results.json", records)
+    atomic_json(output_dir / "summary.json", summary)
 
     if "complete_cd" in summary:
         columns = ["Method", "Visible CD↓", "Visible APD0.1↑", "Visible APD0.05↑", "Visible APD0.02↑",
@@ -986,3 +1084,42 @@ def unproject_depth(depth: np.ndarray, intrinsics: np.ndarray, extrinsics: np.nd
         camera_h = np.concatenate((camera[valid], np.ones((valid.sum(), 1))), axis=1)
         all_points.append((np.linalg.inv(w2c) @ camera_h.T).T[:, :3])
     return np.concatenate(all_points).astype(np.float32)
+
+
+def atomic_json(path: Path, value) -> None:
+    """Replace a checkpoint atomically, keeping the previous file on interruption."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def crop_to_gt_bounds(prediction, gt_vertices, padding):
+    """Crop aligned points to the same oriented-box padding formula as training.
+
+    GT vertices must come from evaluation faces, excluding anonymized surfaces.
+    GT itself remains unchanged for scoring. No boundary caps or new points.
+    """
+    import trimesh
+    if not np.isfinite(padding) or padding < 0:
+        raise ValueError("Padding must be finite and nonnegative")
+    prediction = np.asarray(prediction).reshape(-1, 3)
+    to_box, extents = trimesh.bounds.oriented_bounds(np.asarray(gt_vertices))
+    half = np.asarray(extents) * (0.5 + padding)
+    local = prediction @ to_box[:3, :3].T + to_box[:3, 3]
+    keep = np.isfinite(local).all(axis=1) & (np.abs(local) <= half + 1e-7).all(axis=1)
+    if not keep.any():
+        raise ValueError("GT-bounds crop removed all prediction points")
+    return prediction[keep], dict(protocol="oriented_gt_vertices_post_alignment_v1",
+        padding_per_side=float(padding), to_box=to_box.tolist(), half_extents=half.tolist(),
+        points_before=len(prediction), points_after=int(keep.sum()),
+        removed_fraction=float(1 - keep.mean()))

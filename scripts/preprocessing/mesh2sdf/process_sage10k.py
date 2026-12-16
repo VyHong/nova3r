@@ -2,131 +2,244 @@
 """Generate scene-level surface and UDF samples for rendered SAGE-10K meshes."""
 
 import argparse
-import subprocess
-import sys
-import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import gc
+import json
+import os
 from pathlib import Path
+import sys
+import zipfile
 
 from tqdm import tqdm
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-UDF_SCRIPT = Path(__file__).with_name("udf_sample.py").resolve()
+
+_WORKER_THREADS = 1
+_WORKER_ZIP = None
 
 
-def process_scene(
-    mesh_path,
-    output_prefix,
-    overwrite,
-    color_max_distance=0.05,
-    sample_num=524288,
-    omit_sharp_surface=True,
-    progress=None,
-    batch_size=None,
-):
+def _init_worker(threads_per_worker: int, zip_path=None) -> None:
+    global _WORKER_THREADS, _WORKER_ZIP
+    _WORKER_THREADS = max(1, int(threads_per_worker))
+    os.environ["OMP_NUM_THREADS"] = str(_WORKER_THREADS)
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    if zip_path is not None:
+        _WORKER_ZIP = zipfile.ZipFile(zip_path, "r")
+
+
+def _process_scene_worker(
+    mesh_source: str,
+    output_prefix: str,
+    overwrite: bool,
+    color_max_distance: float,
+    sample_num: int,
+    omit_sharp_surface: bool,
+    omit_color: bool,
+    batch_size,
+    backend: str,
+) -> tuple[str, str]:
     outputs = (
         Path(f"{output_prefix}_surface.npz"),
         Path(f"{output_prefix}_udf.npz"),
     )
     if not overwrite and all(path.is_file() for path in outputs):
-        if progress is not None:
-            progress(4)
-        return "skipped"
+        return "skipped", ""
 
-    output_prefix.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        sys.executable,
-        str(UDF_SCRIPT),
-        "--input_obj",
-        str(mesh_path),
-        "--output_prefix",
-        str(output_prefix),
-        "--color_max_distance",
-        str(color_max_distance),
-        "--sample_num",
-        str(sample_num),
-        "--progress_events",
-    ]
-    if omit_sharp_surface:
-        command.append("--omit_sharp_surface")
-    if batch_size is not None:
-        command.extend(("--batch_size", str(batch_size)))
+    from scripts.preprocessing.mesh2sdf.udf_sample import process_mesh_file
+
     try:
-        completed_stages = 0
-        output_lines = []
-        with tempfile.TemporaryDirectory(
-            prefix=f".{output_prefix.name}_", dir=output_prefix.parent
-        ) as work_dir:
-            with subprocess.Popen(
-                command, cwd=work_dir, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, bufsize=1,
-            ) as process:
-                for line in process.stdout:
-                    if line.strip() == "SAGE_UDF_PROGRESS":
-                        completed_stages += 1
-                        if progress is not None:
-                            progress(1)
-                    else:
-                        output_lines.append(line.rstrip())
-                exit_code = process.wait()
-            if exit_code:
-                raise subprocess.CalledProcessError(exit_code, command)
-        return "processed"
+        if _WORKER_ZIP is not None:
+            input_obj = _WORKER_ZIP.read(mesh_source)
+            file_type = Path(mesh_source).suffix.lstrip(".") or "glb"
+        else:
+            input_obj = mesh_source
+            file_type = None
+        process_mesh_file(
+            input_obj,
+            output_prefix,
+            color_max_distance=color_max_distance,
+            sample_num=sample_num,
+            omit_sharp_surface=omit_sharp_surface,
+            omit_color=omit_color,
+            batch_size=batch_size,
+            backend=backend,
+            nthreads=_WORKER_THREADS,
+            file_type=file_type,
+            verbose=False,
+        )
+        del input_obj
+        gc.collect()
+        return "processed", ""
     except Exception as error:
-        tqdm.write(f"[Error] {mesh_path}: {error}\n" + "\n".join(output_lines[-10:]))
-        return "failed"
-    finally:
-        if progress is not None:
-            progress(max(0, 4 - completed_stages))
+        return "failed", f"[Error] {mesh_source}: {error}"
+
+
+def load_scene_ids(json_paths):
+    scene_ids = []
+    for json_path in json_paths:
+        items = json.loads(Path(json_path).read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            raise ValueError(f"{json_path} must contain a JSON list")
+        for item in items:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"Invalid entry in {json_path}: {item!r}")
+            scene_ids.append(item.strip().split()[0])
+    return list(dict.fromkeys(scene_ids))
 
 
 def main(args):
-    meshes = sorted(args.data_root.resolve().glob("*/scene.glb"))
-    if args.limit is not None:
-        meshes = meshes[: args.limit]
-    if not meshes:
-        raise ValueError(f"No <scene>/scene.glb meshes found under {args.data_root}")
+    data_root = args.data_root.resolve()
+    output_root = args.output_root.resolve()
+    is_zip = data_root.is_file() and data_root.suffix.lower() == ".zip"
 
-    jobs = [
-        (mesh, args.output_root.resolve() / mesh.parent.name / "scene")
-        for mesh in meshes
-    ]
+    if is_zip:
+        with zipfile.ZipFile(data_root, "r") as zf:
+            zip_infos = {
+                Path(info.filename).parent.name: info
+                for info in zf.infolist()
+                if info.filename.endswith("/scene.glb")
+            }
+        if args.scene_list:
+            scene_ids = load_scene_ids(args.scene_list)
+            selected_infos = []
+            missing = []
+            for scene_id in scene_ids:
+                info = zip_infos.get(scene_id)
+                if info is not None:
+                    selected_infos.append((scene_id, info))
+                else:
+                    missing.append(scene_id)
+            selected_infos.sort(key=lambda item: item[1].header_offset)
+            jobs = [
+                (info.filename, output_root / scene_id / "scene")
+                for scene_id, info in selected_infos
+            ]
+            print(
+                f"Loaded {len(scene_ids)} unique scene IDs from {len(args.scene_list)} list(s); "
+                f"found {len(jobs)} scene.glb entries in {data_root.name} ({len(missing)} missing)."
+            )
+            if missing:
+                for sid in missing[:10]:
+                    print(f"  missing: {sid}")
+        else:
+            selected_infos = sorted(zip_infos.items(), key=lambda item: item[1].header_offset)
+            jobs = [
+                (info.filename, output_root / sid / "scene")
+                for sid, info in selected_infos
+            ]
+    else:
+        if args.scene_list:
+            scene_ids = load_scene_ids(args.scene_list)
+            meshes = []
+            missing = []
+            for scene_id in scene_ids:
+                mesh_path = data_root / scene_id / "scene.glb"
+                if mesh_path.is_file():
+                    meshes.append(mesh_path)
+                else:
+                    missing.append(scene_id)
+            print(
+                f"Loaded {len(scene_ids)} unique scene IDs from {len(args.scene_list)} list(s); "
+                f"found {len(meshes)} scene.glb files ({len(missing)} missing)."
+            )
+            if missing:
+                for sid in missing[:10]:
+                    print(f"  missing: {sid}")
+        else:
+            meshes = sorted(data_root.glob("*/scene.glb"))
+        jobs = [(str(mesh), output_root / mesh.parent.name / "scene") for mesh in meshes]
+
+    if args.limit is not None:
+        jobs = jobs[: args.limit]
+    if not jobs:
+        raise ValueError(f"No <scene>/scene.glb meshes found under {data_root}")
+
     if args.dry_run:
         for mesh, prefix in jobs:
             print(f"{mesh} -> {prefix}_{{surface,udf}}.npz")
         return
 
     counts = {"processed": 0, "skipped": 0, "failed": 0}
-    completed_stages = 0
-    progress_lock = threading.Lock()
-    with tqdm(total=len(jobs), desc="Processing SAGE-10K scenes", unit="scene") as progress_bar, ThreadPoolExecutor(max_workers=args.workers) as executor:
-        def report_stages(amount):
-            nonlocal completed_stages
-            with progress_lock:
-                completed_stages += amount
-                progress_bar.set_postfix_str(
-                    f"steps={completed_stages}/{4 * len(jobs)}", refresh=False
-                )
-                progress_bar.update(0)
+    if not args.overwrite:
+        pending_jobs = []
+        for mesh, prefix in jobs:
+            if (
+                Path(f"{prefix}_surface.npz").is_file()
+                and Path(f"{prefix}_udf.npz").is_file()
+            ):
+                counts["skipped"] += 1
+            else:
+                pending_jobs.append((mesh, prefix))
+        if counts["skipped"]:
+            print(
+                f"Pre-skipped {counts['skipped']} already-completed scene(s); "
+                f"{len(pending_jobs)} remaining."
+            )
+        jobs = pending_jobs
+        if not jobs:
+            print(f"Complete: 0 processed, {counts['skipped']} skipped, 0 failed.")
+            return
 
-        futures = {
-            executor.submit(
-                process_scene,
-                mesh,
-                prefix,
-                args.overwrite,
-                args.color_max_distance,
-                args.sample_num,
-                not args.include_sharp_surface,
-                report_stages,
-                args.batch_size,
-            ): mesh
-            for mesh, prefix in jobs
-        }
-        for future in as_completed(futures):
-            counts[future.result()] += 1
-            progress_bar.update(1)
+    cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    threads_per_worker = max(1, cpu_count // max(args.workers, 1))
+    source_desc = f"zip={data_root}" if is_zip else f"dir={data_root}"
+    print(
+        f"Processing {len(jobs)} SAGE-10K scenes with {args.workers} worker(s) "
+        f"({threads_per_worker} thread(s)/worker, backend={args.backend}, {source_desc})..."
+    )
+
+    chunk_size = args.chunk_size or len(jobs)
+    progress = tqdm(
+        total=len(jobs),
+        desc="Processing SAGE-10K scenes",
+        unit="scene",
+    )
+    try:
+        for chunk_start in range(0, len(jobs), chunk_size):
+            chunk = jobs[chunk_start : chunk_start + chunk_size]
+            with ProcessPoolExecutor(
+                max_workers=args.workers,
+                initializer=_init_worker,
+                initargs=(threads_per_worker, str(data_root) if is_zip else None),
+            ) as executor:
+                futures = {
+                    executor.submit(
+                        _process_scene_worker,
+                        mesh,
+                        str(prefix),
+                        args.overwrite,
+                        args.color_max_distance,
+                        args.sample_num,
+                        not args.include_sharp_surface,
+                        args.omit_color,
+                        args.batch_size,
+                        args.backend,
+                    ): mesh
+                    for mesh, prefix in chunk
+                }
+                for future in as_completed(futures):
+                    mesh = futures[future]
+                    try:
+                        status, err_msg = future.result()
+                        counts[status] += 1
+                        if err_msg:
+                            tqdm.write(err_msg)
+                    except Exception as error:
+                        counts["failed"] += 1
+                        tqdm.write(f"[Fatal] {mesh}: {error}")
+                    progress.update(1)
+                    progress.set_postfix(
+                        processed=counts["processed"],
+                        skipped=counts["skipped"],
+                        failed=counts["failed"],
+                    )
+    finally:
+        progress.close()
 
     print(
         f"Complete: {counts['processed']} processed, {counts['skipped']} skipped, "
@@ -147,8 +260,21 @@ if __name__ == "__main__":
         help="Root containing <scene>/scene.glb files.",
     )
     parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument(
+        "--scene-list",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Optional JSON list(s) of '<scene_id> <frame>' or '<scene_id>' entries to filter scenes.",
+    )
     parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--batch-size", type=int, default=None, help="Maximum UDF distance queries per batch (default: all points).")
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Recreate the worker pool every N scenes to bound native memory growth cleanly.",
+    )
+    parser.add_argument("--batch-size", type=int, default=None, help="Maximum UDF distance queries per batch.")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
@@ -167,6 +293,17 @@ if __name__ == "__main__":
         "--include-sharp-surface",
         action="store_true",
         help="Also save sharp-edge surface points for models that use them.",
+    )
+    parser.add_argument(
+        "--omit-color",
+        action="store_true",
+        help="Omit all RGB arrays from generated NPZ files.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "open3d", "igl"),
+        default="auto",
+        help="Closest-point distance backend (default: auto).",
     )
     parser.add_argument("--dry-run", action="store_true")
     parsed = parser.parse_args()

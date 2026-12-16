@@ -1,0 +1,71 @@
+<section id="quantitative" aria-labelledby="quantitative-heading">
+  <h2 id="quantitative-heading">Quantitative results</h2>
+  <p id="quantitative-metrics" class="results-note">Backward Chamfer distance (CD<sub>b</sub>) is measured in cm. Threshold coverage (TC) and F-score are percentages at 10 cm and 5 cm. The best and second-best values in each dataset are highlighted in darker and lighter blue.</p>
+  <div class="table-scroll" role="region" aria-label="Quantitative comparison table" tabindex="0">
+    <table class="results-table benchmark" aria-describedby="quantitative-metrics">
+      <colgroup span="1"></colgroup><colgroup span="3"></colgroup><colgroup span="3"></colgroup><colgroup span="3"></colgroup>
+      <thead>
+        <tr><th rowspan="2" scope="col">Method</th><th scope="colgroup" colspan="3">Visible</th><th scope="colgroup" colspan="3">Occluded</th><th scope="colgroup" colspan="3">Complete</th></tr>
+        <tr><th scope="col">CD<sub>b</sub> ↓</th><th scope="col">TC<sub>.10</sub> ↑</th><th scope="col">TC<sub>.05</sub> ↑</th><th scope="col">CD<sub>b</sub> ↓</th><th scope="col">TC<sub>.10</sub> ↑</th><th scope="col">TC<sub>.05</sub> ↑</th><th scope="col">CD<sub>b</sub> ↓</th><th scope="col">F<sub>.10</sub> ↑</th><th scope="col">F<sub>.05</sub> ↑</th></tr>
+      </thead>
+      <tbody>
+        <tr class="dataset"><th scope="rowgroup" colspan="10">3D-FRONT</th></tr>
+        <tr><th scope="row">LaRI</th><td class="runner-up">12.68</td><td class="runner-up">66.61</td><td class="runner-up">38.55</td><td>21.12</td><td>54.80</td><td class="runner-up">28.75</td><td>19.54</td><td class="runner-up">60.47</td><td class="runner-up">32.50</td></tr>
+        <tr><th scope="row">NOVA3R</th><td>15.90</td><td>52.48</td><td>27.71</td><td>21.18</td><td>50.95</td><td>27.30</td><td>20.63</td><td>56.41</td><td>30.11</td></tr>
+        <tr><th scope="row">VolFill</th><td>16.98</td><td>54.34</td><td>30.14</td><td>24.18</td><td>46.33</td><td>23.83</td><td>23.09</td><td>54.89</td><td>30.03</td></tr>
+        <tr><th scope="row">PaGeR</th><td>24.13</td><td>54.52</td><td>28.36</td><td>36.25</td><td>27.18</td><td>11.93</td><td>31.48</td><td>49.64</td><td>25.86</td></tr>
+        <tr><th scope="row">GenRecon</th><td>13.32</td><td>61.39</td><td>32.03</td><td class="runner-up">19.87</td><td class="runner-up">54.89</td><td>28.26</td><td class="runner-up">19.06</td><td>51.18</td><td>26.11</td></tr>
+        <tr><th scope="row">PAMO3R (ours)</th><td class="best">12.61</td><td class="best">78.39</td><td class="best">54.70</td><td class="best">16.25</td><td class="best">72.94</td><td class="best">50.50</td><td class="best">15.31</td><td class="best">73.37</td><td class="best">50.06</td></tr>
+      </tbody>
+      <tbody>
+        <tr class="dataset"><th scope="rowgroup" colspan="10">SAGE-10K</th></tr>
+        <tr><th scope="row">LaRI</th><td>6.90</td><td>81.11</td><td>47.36</td><td>9.87</td><td>65.37</td><td>33.95</td><td>8.80</td><td>72.39</td><td>41.23</td></tr>
+        <tr><th scope="row">NOVA3R</th><td>10.45</td><td>56.18</td><td>25.86</td><td>12.53</td><td>52.02</td><td>30.08</td><td>11.76</td><td>59.73</td><td>33.56</td></tr>
+        <tr><th scope="row">VolFill</th><td>9.16</td><td>73.32</td><td>42.75</td><td>10.92</td><td>62.25</td><td>31.49</td><td>10.28</td><td>71.18</td><td>41.79</td></tr>
+        <tr><th scope="row">PaGeR</th><td>6.78</td><td>84.38</td><td>42.47</td><td>12.39</td><td>55.97</td><td>30.06</td><td>10.43</td><td>78.44</td><td>47.83</td></tr>
+        <tr><th scope="row">GenRecon</th><td class="runner-up">4.47</td><td class="runner-up">94.66</td><td class="runner-up">75.01</td><td class="runner-up">6.78</td><td class="runner-up">76.19</td><td class="runner-up">48.54</td><td class="runner-up">5.92</td><td class="runner-up">86.32</td><td class="runner-up">60.30</td></tr>
+        <tr><th scope="row">PAMO3R (ours)</th><td class="best">4.15</td><td class="best">95.79</td><td class="best">76.09</td><td class="best">4.29</td><td class="best">95.12</td><td class="best">74.46</td><td class="best">4.24</td><td class="best">94.93</td><td class="best">74.83</td></tr>
+      </tbody>
+      <tbody>
+        <tr class="dataset"><th scope="rowgroup" colspan="10">ScanNet++</th></tr>
+        <tr><th scope="row">LaRI</th><td class="runner-up">11.62</td><td class="best">70.94</td><td class="best">43.99</td><td>18.84</td><td>50.02</td><td>26.72</td><td>14.34</td><td class="best">62.82</td><td class="runner-up">36.26</td></tr>
+        <tr><th scope="row">NOVA3R</th><td>14.02</td><td>58.91</td><td>33.94</td><td>15.91</td><td>56.45</td><td>30.27</td><td>14.69</td><td>59.03</td><td>33.56</td></tr>
+        <tr><th scope="row">VolFill</th><td>12.30</td><td>64.29</td><td>37.80</td><td>14.46</td><td>57.60</td><td>31.13</td><td>13.19</td><td class="runner-up">61.23</td><td>35.72</td></tr>
+        <tr><th scope="row">PaGeR</th><td>19.71</td><td>62.50</td><td class="runner-up">39.00</td><td>35.98</td><td>31.56</td><td>14.79</td><td>25.73</td><td>60.21</td><td class="best">38.58</td></tr>
+        <tr><th scope="row">GenRecon</th><td>11.95</td><td>63.78</td><td>36.68</td><td class="runner-up">13.40</td><td class="runner-up">61.31</td><td class="runner-up">35.66</td><td class="runner-up">12.54</td><td>54.47</td><td>28.67</td></tr>
+        <tr><th scope="row">PAMO3R (ours)</th><td class="best">10.99</td><td class="runner-up">66.77</td><td>38.37</td><td class="best">12.62</td><td class="best">62.91</td><td class="best">36.48</td><td class="best">11.68</td><td>55.32</td><td>29.73</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+<section id="ablation" aria-labelledby="ablation-heading">
+  <h2 id="ablation-heading">Ablations</h2>
+  <p id="ablation-metrics" class="results-note">Both studies use 50 matched SAGE-10K samples. Coverage and F-score use a 5 cm threshold.</p>
+  <div class="ablation-grid">
+    <div class="table-scroll" role="region" aria-label="VAE reconstruction table" tabindex="0">
+      <table class="results-table compact" aria-describedby="ablation-metrics">
+        <caption>VAE reconstruction</caption>
+        <thead>
+          <tr><th scope="col">Method</th><th scope="col">Complete<br>CD<sub>b</sub> ↓</th><th scope="col">Occluded<br>TC<sub>.05</sub> ↑</th><th scope="col">Complete<br>F<sub>.05</sub> ↑</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Original VAE + SDF</th><td>4.33</td><td>81.46</td><td>83.98</td></tr>
+          <tr><th scope="row">Fine-tuned VAE + MeshUDF</th><td class="best">3.04</td><td class="best">87.93</td><td class="best">86.59</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-scroll" role="region" aria-label="Geometry conditioning and ray embeddings table" tabindex="0">
+      <table class="results-table compact" aria-describedby="ablation-metrics">
+        <caption>Geometry conditioning and ray embeddings</caption>
+        <thead>
+          <tr><th scope="col">Method</th><th scope="col">Complete<br>CD<sub>b</sub> ↓</th><th scope="col">Occluded<br>TC<sub>.05</sub> ↑</th><th scope="col">Complete<br>F<sub>.05</sub> ↑</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">w/o geometry</th><td>5.41</td><td>63.82</td><td>63.91</td></tr>
+          <tr><th scope="row">w/o ray embeddings</th><td>5.51</td><td>63.04</td><td>63.69</td></tr>
+          <tr><th scope="row">Full model</th><td class="best">5.10</td><td class="best">66.49</td><td class="best">66.74</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
